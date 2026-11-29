@@ -1,7 +1,7 @@
 {
-  "version": "2026-11-21-09ebad9",
-  "rev": "09ebad981293d25d9fc8f95b238a05f4e1f93599",
-  "hash": "sha256-NZ207l+1wVN5RcvFp1q4r9eelffCpYkPMDKRIIIXT2c=",
+  "version": "2026-11-26-c27279c",
+  "rev": "c27279c345dede5333a2851c2e47f384439b89d0",
+  "hash": "sha256-P32seDBEuprDAir3gUt1NnBPh/3nnO3cpGQLmw/sUzU=",
   "cargoHash": "sha256-9bywLF+etHdTHvmvB0TgwaUiUNYKjh7WDOTS5bgkHYA=",
   "androidPlatform": "37.0",
   "composeWebview": "1.0.3",
