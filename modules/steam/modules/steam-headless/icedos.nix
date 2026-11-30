@@ -2,7 +2,13 @@
 # session(s) it streams and keeps Steam itself working (rfkill, InputPlumber,
 # steamwebhelper's audio name). Gamescope, Sunshine and the session helper all live in
 # `sunshine-headless`.
-{ icedosLib, lib, ... }:
+{
+  cfg ? config,
+  config,
+  icedosLib,
+  lib,
+  ...
+}:
 
 {
   options.icedos.applications.steam.headless-session = import ./options.nix {
@@ -142,6 +148,7 @@
   meta = {
     name = "steam-headless";
 
+    # steam/icedos.nix:94 builds jovian-stubs when this module's steamOS is on.
     dependencies = [
       {
         modules = [
@@ -153,6 +160,14 @@
         url = "github:icedos/gaming";
         modules = [
           "sunshine-headless-gamescope"
+        ];
+      }
+    ]
+    ++ lib.optionals cfg.applications.steam."headless-session".steamOS [
+      {
+        url = "github:icedos/providers";
+        modules = [
+          "jovian"
         ];
       }
     ];

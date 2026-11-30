@@ -1,4 +1,6 @@
 {
+  cfg ? config,
+  config,
   lib,
   icedosLib,
   ...
@@ -194,7 +196,7 @@
           assertions = [
             {
               assertion = agent-bridge.enable -> hasAgentLaunch;
-              message = "icedos.applications.zed.agent-bridge needs the agent-launch module from github:icedos/ai-tools.";
+              message = "icedos.applications.zed.agent-bridge is enabled outside the TOML config, so the agent-launch module from github:icedos/ai-tools was not pulled in. Set icedos.applications.zed.agent-bridge.enable = true in config.toml (or a configs/*.toml file) instead of in a .nix module.";
             }
           ];
 
@@ -436,8 +438,15 @@
 
   meta = {
     name = "zed";
-    # agent-bridge extends agent-launch's picker and agent registry.
+    # Ungated: zed reads icedos.desktop.* options and the mkButtonLayoutString helper.
     dependencies = [
+      {
+        url = "github:icedos/desktop";
+        modules = [ "default" ];
+      }
+    ]
+    # Gated on TOML: a .nix-set agent-bridge.enable cannot pull agent-launch.
+    ++ lib.optionals cfg.applications.zed."agent-bridge".enable [
       {
         url = "github:icedos/ai-tools";
         modules = [ "agent-launch" ];
