@@ -22,6 +22,7 @@ ENV_AGENT = "ZED_AGENT_BRIDGE_AGENT"
 ENV_PID = "ZED_AGENT_BRIDGE_PID"
 NONCE_PREFIX = "zab-"
 TMUX_SOCKET = "zed-agent-bridge"
+WATCH_SWEEP_TICKS = 20  # the per-session watcher reconciles every 60s
 _warned_dirs: set[Path] = set()
 
 
@@ -95,6 +96,38 @@ def _zed_titles(db: str) -> dict[str, str]:
         return dict(con.execute("select terminal_id, title from sidebar_terminal_threads"))
     finally:
         con.close()
+
+
+def zed_running(proc_root: str = "/proc") -> bool:
+    """NixOS runs the editor as .zed-editor-wrapped, so the name can lead with dots."""
+    try:
+        pids = [p for p in os.listdir(proc_root) if p.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        try:
+            comm = Path(proc_root, pid, "comm").read_text()
+        except OSError:
+            continue
+        if comm.strip().lower().lstrip(".-_").startswith("zed"):
+            return True
+    return False
+
+
+def zed_threads(cfg: dict) -> set[str] | None:
+    """Terminal ids Zed still lists; None when that is unknowable (crash, lock, remote)."""
+    if remote_target(cfg):
+        return None
+    db = os.path.expanduser(cfg.get("zedDb") or "")
+    if not db or not os.path.exists(db):
+        return None
+    try:
+        titles = _zed_titles(db)
+    except (OSError, sqlite3.Error):
+        return None
+    if not titles or not zed_running():
+        return None
+    return set(titles)
 
 
 def resolve_local(db, emit_title, timeout):
@@ -400,22 +433,30 @@ def claude_hook(stdin) -> int:
     return 0
 
 
-def _watch(tid, agent, latest, cwd, since, current, parent):
+def _watch(tid, agent, latest, cwd, since, current, parent, cfg=None):
     owned = OWNED.get(latest)
     if owned:
         latest = lambda _cwd, _since: owned(parent)  # noqa: E731
+    ticks = 0
     while True:
         alive = os.getppid() == parent
         try:
             current = watch_once(tid, agent, latest, cwd, since, current, exact=bool(owned))
         except Exception as e:  # noqa: BLE001
             log(f"watch failed: {e!r}")
+        if cfg is not None and ticks % WATCH_SWEEP_TICKS == 0:
+            # Catches a thread deleted while still attached, where no detach event arrives.
+            try:
+                reconcile(TMUX_SOCKET, cfg)
+            except Exception as e:  # noqa: BLE001
+                log(f"watch sweep failed: {e!r}")
+        ticks += 1
         if not alive:
             return
         time.sleep(3)
 
 
-def _spawn_watcher(tid, agent, latest, cwd, since, current):
+def _spawn_watcher(tid, agent, latest, cwd, since, current, cfg=None):
     parent = os.getpid()
     if os.fork() != 0:
         return
@@ -424,7 +465,7 @@ def _spawn_watcher(tid, agent, latest, cwd, since, current):
         devnull = os.open(os.devnull, os.O_RDWR)
         for fd in (0, 1, 2):
             os.dup2(devnull, fd)
-        _watch(tid, agent, latest, cwd, since, current, parent)
+        _watch(tid, agent, latest, cwd, since, current, parent, cfg)
     finally:
         os._exit(0)
 
@@ -466,33 +507,119 @@ def detached_timeout_seconds(cfg: dict) -> float:
     return float(cfg.get("tmux", {}).get("detachedTimeout", 0)) * 60
 
 
+def _tmux(socket: str, *args: str, capture: bool = False) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["tmux", "-L", socket, "-f", "/dev/null", *args],
+        stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+        stderr=subprocess.PIPE if capture else subprocess.DEVNULL,
+        text=True,
+        check=False,
+    )
+
+
+def tmux_sessions(socket: str = TMUX_SOCKET) -> list[dict]:
+    fmt = "\t".join(
+        ("#{session_name}", "#{session_attached}", "#{@zab_tid}", "#{@zab_remote}", "#{@zab_detached_at}")
+    )
+    res = _tmux(socket, "list-sessions", "-F", fmt, capture=True)
+    if res.returncode != 0:
+        return []
+    rows = []
+    for line in res.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 5:
+            continue
+        rows.append(
+            {
+                "name": parts[0],
+                "attached": parts[1] not in ("", "0"),
+                "tid": parts[2],
+                "remote": parts[3] == "1",
+                "detached_at": parts[4],
+            }
+        )
+    return rows
+
+
+def _number(value: str) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def tmux_tag(session: str, tid: str, remote: bool = False, socket: str = TMUX_SOCKET) -> None:
+    _tmux(socket, "set-option", "-t", session, "@zab_tid", tid)
+    if remote:
+        _tmux(socket, "set-option", "-t", session, "@zab_remote", "1")
+
+
+def reconcile(socket: str, cfg: dict, now: float | None = None) -> list[str]:
+    """Kill our sessions whose Zed thread is gone, or that stayed detached past the timeout."""
+    now = time.time() if now is None else now
+    timeout = detached_timeout_seconds(cfg)
+    threads = zed_threads(cfg)
+    present = {tmux_session_name(t) for t in threads} if threads is not None else set()
+
+    def listed(s: dict) -> bool:
+        # Without the tag the session name is the only record of the thread it belongs to.
+        return s["tid"] in threads if s["tid"] else s["name"] in present
+
+    ours = [s for s in tmux_sessions(socket) if s["name"].startswith(NONCE_PREFIX)]
+    if threads is not None and ours and not any(listed(s) for s in ours if not s["remote"]):
+        # One match proves this is the database these sessions came from; none means a wrong
+        # or half-written one, where every session would look removed.
+        log("reconcile skipped removals: no session matches the thread list")
+        threads = None
+    killed = []
+    for s in ours:
+        if threads is not None and not s["remote"] and not listed(s):
+            _tmux(socket, "kill-session", "-t", s["name"])
+            killed.append(s["name"])
+            continue
+        if s["attached"]:
+            if s["detached_at"]:
+                _tmux(socket, "set-option", "-u", "-t", s["name"], "@zab_detached_at")
+            continue
+        if timeout <= 0:
+            continue
+        detached_at = _number(s["detached_at"])
+        if detached_at is None:
+            # Start the clock at the first sweep that sees it detached; the hook sets it exactly.
+            _tmux(socket, "set-option", "-t", s["name"], "@zab_detached_at", str(int(now)))
+        elif now - detached_at >= timeout:
+            _tmux(socket, "kill-session", "-t", s["name"])
+            killed.append(s["name"])
+    if killed:
+        log(f"reconcile killed {killed}")
+    return killed
+
+
 def tmux_hook_command(timeout_secs: float, socket: str = TMUX_SOCKET) -> str:
     sock = shlex.quote(socket)
     delay = shlex.quote(str(timeout_secs))
     return f"run-shell -b 'zed-agent-bridge timeout-kill --socket {sock} --session #{{q:session_name}} --delay {delay}'"
 
 
-def cmd_timeout_kill(socket: str, session: str, delay: float) -> int:
+def cmd_timeout_kill(socket: str, session: str, delay: float, cfg: dict | None = None) -> int:
     token = secrets.token_hex(8)
-    subprocess.run(
-        ["tmux", "-L", socket, "-f", "/dev/null", "set-option", "-t", session, "@zab_detach_token", token],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    _tmux(socket, "set-option", "-t", session, "@zab_detach_token", token)
+    _tmux(socket, "set-option", "-t", session, "@zab_detached_at", str(int(time.time())))
+    try:
+        reconcile(socket, cfg or {})
+    except Exception as e:  # noqa: BLE001 - the sweep must never block the kill below
+        log(f"reconcile on detach failed: {e!r}")
     time.sleep(delay)
-    res = subprocess.run(
-        ["tmux", "-L", socket, "-f", "/dev/null", "display-message", "-t", session, "-p", "#{@zab_detach_token}:#{session_attached}"],
-        capture_output=True,
-        text=True,
-    )
+    fmt = "#{@zab_detach_token}:#{session_attached}"
+    res = _tmux(socket, "display-message", "-t", session, "-p", fmt, capture=True)
     if res.returncode != 0:
         return 0
     if res.stdout.strip() == f"{token}:0":
-        subprocess.run(
-            ["tmux", "-L", socket, "-f", "/dev/null", "kill-session", "-t", session],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        _tmux(socket, "kill-session", "-t", session)
+    try:
+        reconcile(socket, cfg or {})
+    except Exception as e:  # noqa: BLE001
+        log(f"reconcile after timeout failed: {e!r}")
     return 0
 
 
@@ -515,6 +642,8 @@ def tmux_create_session(
     hook_cmd: str | None = None,
     socket: str = TMUX_SOCKET,
     title: str | None = None,
+    tid: str | None = None,
+    remote: bool = False,
 ) -> None:
     cmd = [
         "tmux",
@@ -552,6 +681,9 @@ def tmux_create_session(
         subprocess.run(["tmux", "-L", socket, "-f", "/dev/null", "select-pane", "-t", session, "-T", title], check=False)
     if hook_cmd:
         subprocess.run(["tmux", "-L", socket, "-f", "/dev/null", "set-hook", "-t", session, "client-detached", hook_cmd], check=False)
+    if tid:
+        # Recorded on the session so the sweep can find it without parsing the name.
+        tmux_tag(session, tid, remote, socket)
 
 
 def build_inner_cmd(
@@ -596,6 +728,7 @@ def cmd_inner_launch(
     sid: str | None,
     cmd_argv: list[str],
     env_file: str | None = None,
+    cfg: dict | None = None,
 ) -> int:
     if not cmd_argv:
         return 0
@@ -625,12 +758,16 @@ def cmd_inner_launch(
     os.environ[ENV_AGENT] = agent
     latest = LOCATORS.get(locator, {}).get("latest") if locator else None
     if latest:
-        _spawn_watcher(tid, agent, latest, os.getcwd(), since, sid)
+        _spawn_watcher(tid, agent, latest, os.getcwd(), since, sid, cfg or None)
     os.execvpe(cmd_argv[0], cmd_argv, os.environ)
 
 
 def cmd_launch(cfg: dict, cfg_path: str) -> int:
     since = time.time() - 1
+    try:
+        reconcile(TMUX_SOCKET, cfg)
+    except Exception as e:  # noqa: BLE001 - a failed sweep must not block the agent
+        log(f"launch sweep failed: {e!r}")
     resolved = None
     try:
         resolved = _resolve(cfg)
@@ -648,6 +785,7 @@ def cmd_launch(cfg: dict, cfg_path: str) -> int:
         try:
             if tmux_has_session(session):
                 log(f"attach tid={tid} session={session}")
+                tmux_tag(session, tid, remote=bool(remote_target(cfg)))
                 tmux_attach(session)
                 return 0
         except OSError as e:
@@ -683,7 +821,14 @@ def cmd_launch(cfg: dict, cfg_path: str) -> int:
         inner_cmd = build_inner_cmd(cfg_path, tid, name, locator, since, sid, argv, env_file=env_file)
         try:
             write_env(tid, tmux_env)
-            tmux_create_session(session, inner_cmd, hook_cmd, title=resolved[1] if resolved else None)
+            tmux_create_session(
+                session,
+                inner_cmd,
+                hook_cmd,
+                title=resolved[1] if resolved else None,
+                tid=tid,
+                remote=bool(remote_target(cfg)),
+            )
             tmux_attach(session)
             return 0
         except Exception as e:
@@ -742,18 +887,26 @@ def main(argv: list[str]) -> int:
     tk.add_argument("--session", required=True)
     tk.add_argument("--delay", type=float, required=True)
     args = parser.parse_args(argv)
+    cfg = {}
+    if args.config:
+        try:
+            cfg = json.loads(Path(args.config).read_text())
+        except (OSError, ValueError):
+            if args.cmd in ("resolve", "launch"):
+                raise
     if args.cmd == "claude-hook":
         return claude_hook(sys.stdin)
     if args.cmd == "timeout-kill":
-        return cmd_timeout_kill(args.socket, args.session, args.delay)
+        return cmd_timeout_kill(args.socket, args.session, args.delay, cfg)
     if args.cmd == "inner-launch":
         cmd_argv = args.cmd_argv
         if cmd_argv and cmd_argv[0] == "--":
             cmd_argv = cmd_argv[1:]
-        return cmd_inner_launch(args.tid, args.agent, args.locator, args.since, args.sid, cmd_argv, env_file=args.env_file)
+        return cmd_inner_launch(
+            args.tid, args.agent, args.locator, args.since, args.sid, cmd_argv, env_file=args.env_file, cfg=cfg
+        )
     if not args.config:
         parser.error("--config is required for resolve and launch")
-    cfg = json.loads(Path(args.config).read_text())
     if args.cmd == "resolve":
         return cmd_resolve(cfg, args.timeout)
     return cmd_launch(cfg, args.config)

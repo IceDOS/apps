@@ -401,30 +401,21 @@ class TmuxTest(TmpHome):
         self.assertIn("#{q:session_name}", cmd_quoted)
 
     def test_timeout_kill_matches_token_and_kills(self):
-        with mock.patch.object(zab.time, "sleep"), \
-             mock.patch.object(zab.subprocess, "run") as mock_run:
-            mock_run.side_effect = [
-                mock.Mock(returncode=0), # set-option
-                mock.Mock(returncode=0, stdout="tok123:0"), # display-message
-                mock.Mock(returncode=0), # kill-session
-            ]
-            with mock.patch.object(zab.secrets, "token_hex", return_value="tok123"):
-                zab.cmd_timeout_kill("sock1", "s1", 10.0)
-            self.assertEqual(mock_run.call_count, 3)
-            kill_args = mock_run.call_args_list[2][0][0]
-            self.assertIn("kill-session", kill_args)
-            self.assertIn("s1", kill_args)
+        tmux = FakeTmux([{"name": "s1", "attached": False}])
+        with mock.patch.object(zab, "_tmux", tmux), mock.patch.object(zab.time, "sleep"):
+            zab.cmd_timeout_kill("sock1", "s1", 10.0)
+        self.assertEqual(tmux.killed, ["s1"])
 
-    def test_timeout_kill_mismatched_token_does_not_kill(self):
-        with mock.patch.object(zab.time, "sleep"), \
-             mock.patch.object(zab.subprocess, "run") as mock_run:
-            mock_run.side_effect = [
-                mock.Mock(returncode=0), # set-option
-                mock.Mock(returncode=0, stdout="other_token:0"), # display-message (superseded)
-            ]
-            with mock.patch.object(zab.secrets, "token_hex", return_value="tok123"):
-                zab.cmd_timeout_kill("sock1", "s1", 10.0)
-            self.assertEqual(mock_run.call_count, 2)
+    def test_timeout_kill_after_reattach_does_not_kill(self):
+        tmux = FakeTmux([{"name": "s1", "attached": True}])
+        with mock.patch.object(zab, "_tmux", tmux), mock.patch.object(zab.time, "sleep"):
+            zab.cmd_timeout_kill("sock1", "s1", 10.0)
+        self.assertEqual(tmux.killed, [])
+
+    def test_timeout_kill_when_session_is_gone_does_nothing(self):
+        tmux = FakeTmux([])
+        with mock.patch.object(zab, "_tmux", tmux), mock.patch.object(zab.time, "sleep"):
+            self.assertEqual(zab.cmd_timeout_kill("sock1", "gone", 10.0), 0)
 
     def test_detached_timeout_seconds(self):
         self.assertEqual(zab.detached_timeout_seconds({"tmux": {"detachedTimeout": 5}}), 300.0)
@@ -589,11 +580,11 @@ class TmuxTest(TmpHome):
     def test_main_timeout_kill_with_and_without_config(self):
         with mock.patch.object(zab, "cmd_timeout_kill", return_value=0) as mock_tk:
             zab.main(["timeout-kill", "--socket", "s1", "--session", "sess1", "--delay", "5.0"])
-            mock_tk.assert_called_with("s1", "sess1", 5.0)
+            mock_tk.assert_called_with("s1", "sess1", 5.0, {})
 
             mock_tk.reset_mock()
             zab.main(["--config", "/path/to/cfg.json", "timeout-kill", "--socket", "s2", "--session", "sess2", "--delay", "10.0"])
-            mock_tk.assert_called_with("s2", "sess2", 10.0)
+            mock_tk.assert_called_with("s2", "sess2", 10.0, {})
 
     def test_inner_launch_missing_env_file_keeps_env_and_execs(self):
         missing_file = self.root / "nonexistent.env"
@@ -602,6 +593,308 @@ class TmuxTest(TmpHome):
             zab.cmd_inner_launch("t1", "pi-agent", None, 100.0, "s1", ["pi-agent"], env_file=str(missing_file))
             self.assertEqual(os.environ["INHERITED"], "yes")
             mock_exec.assert_called_once()
+
+
+class FakeTmux:
+    """Just enough tmux for reconcile: session options live in memory."""
+
+    def __init__(self, sessions):
+        self.sessions = sessions
+        self.calls = []
+        self.killed = []
+
+    def _find(self, name):
+        for s in self.sessions:
+            if s["name"] == name:
+                return s
+        return None
+
+    @staticmethod
+    def _key(option):
+        return option.lstrip("@").removeprefix("zab_")
+
+    def __call__(self, socket, *args, capture=False):
+        self.calls.append(args)
+        cmd, rest = args[0], list(args[1:])
+        if cmd == "list-sessions":
+            live = [s for s in self.sessions if s["name"] not in self.killed]
+            out = "".join(
+                "{}\t{}\t{}\t{}\t{}\n".format(
+                    s["name"],
+                    1 if s["attached"] else 0,
+                    s.get("tid", ""),
+                    "1" if s.get("remote") else "",
+                    s.get("detached_at", ""),
+                )
+                for s in live
+            )
+            return mock.Mock(returncode=0, stdout=out)
+        if cmd == "kill-session":
+            self.killed.append(rest[rest.index("-t") + 1])
+            return mock.Mock(returncode=0, stdout="")
+        if cmd == "set-option":
+            target = self._find(rest[rest.index("-t") + 1])
+            if target is None:
+                return mock.Mock(returncode=1, stdout="")
+            if "-u" in rest:
+                target.pop(self._key(rest[-1]), None)
+            else:
+                target[self._key(rest[-2])] = rest[-1]
+            return mock.Mock(returncode=0, stdout="")
+        if cmd == "display-message":
+            s = self._find(rest[rest.index("-t") + 1])
+            if s is None:
+                return mock.Mock(returncode=1, stdout="")
+            return mock.Mock(returncode=0, stdout=f"{s.get('detach_token', '')}:{1 if s['attached'] else 0}")
+        raise AssertionError(f"unexpected tmux call {args}")
+
+
+def zed_db_for(root: Path, tids) -> str:
+    db = root / f"zed/db{len(list(root.glob('zed/*.sqlite')))}.sqlite"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    make_zed_db(db, [(t, t) for t in tids])
+    return str(db)
+
+
+class ReconcileTest(TmpHome):
+    def setUp(self):
+        super().setUp()
+        self.now = 1_800_000_000.0
+
+    def session(self, name, attached=False, **kw):
+        s = {"name": name, "attached": attached}
+        s.update(kw)
+        return s
+
+    def reconcile(self, sessions, tids, *, zed=True, timeout=30, db=None, remote=False):
+        self.tmux = FakeTmux(sessions)
+        cfg = {
+            "tmux": {"detachedTimeout": timeout},
+            "zedDb": db if db is not None else zed_db_for(self.root, tids),
+            "remoteLookup": True,
+        }
+        ssh = "10.0.0.1 1 10.0.0.2 2" if remote else ""
+        with mock.patch.object(zab, "_tmux", self.tmux), \
+             mock.patch.object(zab, "zed_running", return_value=zed), \
+             mock.patch.dict(os.environ, {"SSH_CONNECTION": ssh}):
+            return zab.reconcile("sock1", cfg, now=self.now)
+
+    def test_kills_attached_session_whose_thread_is_gone(self):
+        sessions = [self.session("zab-t1", attached=True), self.session("zab-t2", attached=True)]
+        killed = self.reconcile(sessions, ["t2"])
+        self.assertEqual(killed, ["zab-t1"])
+        self.assertEqual(self.tmux.killed, ["zab-t1"])
+
+    def test_kills_a_tagged_session_whatever_its_name_says(self):
+        sessions = [self.session("zab-renamed", attached=True, tid="t1"), self.session("zab-t2", tid="t2")]
+        killed = self.reconcile(sessions, ["t2"])
+        self.assertEqual(killed, ["zab-renamed"])
+
+    def test_never_touches_sessions_we_did_not_create(self):
+        killed = self.reconcile([self.session("vim", attached=True, tid="t1")], ["t2"])
+        self.assertEqual(killed, [])
+
+    def test_keeps_session_with_row(self):
+        killed = self.reconcile([self.session("zab-t1", attached=True)], ["t1"])
+        self.assertEqual(killed, [])
+        self.assertEqual(self.tmux.killed, [])
+
+    def test_kills_detached_past_timeout(self):
+        killed = self.reconcile(
+            [self.session("zab-t1", attached=False, detached_at=str(int(self.now - 1900)))], ["t1"]
+        )
+        self.assertEqual(killed, ["zab-t1"])
+
+    def test_keeps_detached_within_timeout(self):
+        killed = self.reconcile(
+            [self.session("zab-t1", attached=False, detached_at=str(int(self.now - 60)))], ["t1"]
+        )
+        self.assertEqual(killed, [])
+        self.assertNotIn(("set-option", "-t", "zab-t1", "@zab_detached_at", str(int(self.now - 60))), self.tmux.calls)
+
+    def test_stamps_first_detached_sighting(self):
+        sessions = [self.session("zab-t1", attached=False)]
+        killed = self.reconcile(sessions, ["t1"])
+        self.assertEqual(killed, [])
+        self.assertEqual(sessions[0]["detached_at"], str(int(self.now)))
+
+    def test_reattached_session_drops_stale_stamp(self):
+        sessions = [self.session("zab-t1", attached=True, detached_at=str(int(self.now - 1900)))]
+        killed = self.reconcile(sessions, ["t1"])
+        self.assertEqual(killed, [])
+        self.assertNotIn("detached_at", sessions[0])
+
+    def fake_proc(self, entries):
+        root = self.root / "proc"
+        for pid, (comm, argv0) in entries.items():
+            d = root / pid
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "comm").write_text(comm + "\n")
+            (d / "cmdline").write_bytes(argv0.encode() + b"\0--flag\0")
+        return str(root)
+
+    def test_zed_running_matches_the_nix_wrapper(self):
+        root = self.fake_proc({"1": (".zed-editor-wra", "/nix/store/x/libexec/zed-editor")})
+        self.assertTrue(zab.zed_running(root))
+
+    def test_zed_running_ignores_a_plain_wrapper(self):
+        root = self.fake_proc({"1": ("python3", "/home/me/.local/bin/zed-agent-bridge")})
+        self.assertFalse(zab.zed_running(root))
+
+    def test_zed_running_ignores_our_own_processes(self):
+        root = self.fake_proc({"1": ("tmux: server", "tmux"), "2": ("python3", "/nix/store/x/bin/python3")})
+        self.assertFalse(zab.zed_running(root))
+
+    def test_zed_running_without_proc(self):
+        self.assertFalse(zab.zed_running(str(self.root / "nope")))
+
+    def test_unknown_when_zed_is_not_running(self):
+        killed = self.reconcile([self.session("zab-t1", attached=True)], ["t2"], zed=False)
+        self.assertEqual(killed, [])
+
+    def test_unknown_when_db_is_missing(self):
+        killed = self.reconcile([self.session("zab-t1", attached=True)], ["t2"], db=str(self.root / "nope.sqlite"))
+        self.assertEqual(killed, [])
+
+    def test_unknown_when_db_is_not_a_database(self):
+        bad = self.root / "zed/broken.sqlite"
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_text("not sqlite")
+        killed = self.reconcile([self.session("zab-t1", attached=True)], ["t2"], db=str(bad))
+        self.assertEqual(killed, [])
+
+    def test_unknown_when_thread_table_is_empty(self):
+        killed = self.reconcile([self.session("zab-t1", attached=True)], [])
+        self.assertEqual(killed, [])
+
+    def test_remote_thread_is_not_killed_for_a_missing_row(self):
+        killed = self.reconcile([self.session("zab-t1", attached=True)], ["t2"], remote=True)
+        self.assertEqual(killed, [])
+        killed = self.reconcile([self.session("zab-t1", attached=True, remote=True)], ["t2"])
+        self.assertEqual(killed, [])
+
+    def test_ignores_foreign_sessions(self):
+        killed = self.reconcile(
+            [self.session("other", attached=False, detached_at=str(int(self.now - 9999)))], ["t1"]
+        )
+        self.assertEqual(killed, [])
+
+    def test_removals_are_skipped_when_no_session_matches_the_list(self):
+        # A wrong or half-written database would otherwise kill every session at once.
+        sessions = [self.session("zab-t1", attached=True), self.session("zab-t2", attached=True)]
+        killed = self.reconcile(sessions, ["other"])
+        self.assertEqual(killed, [])
+
+    def test_only_the_session_whose_thread_is_gone_dies(self):
+        sessions = [self.session("zab-t1", attached=True), self.session("zab-t2", attached=True)]
+        killed = self.reconcile(sessions, ["t2", "t3"])
+        self.assertEqual(killed, ["zab-t1"])
+
+    def test_timeout_zero_keeps_detached_but_still_drops_removed_threads(self):
+        killed = self.reconcile(
+            [self.session("zab-t1", attached=False, detached_at=str(int(self.now - 99999)))], ["t1"], timeout=0
+        )
+        self.assertEqual(killed, [])
+        sessions = [self.session("zab-t1", attached=False), self.session("zab-t2")]
+        killed = self.reconcile(sessions, ["t2"], timeout=0)
+        self.assertEqual(killed, ["zab-t1"])
+
+    def test_timeout_kill_stamps_kills_own_and_sweeps(self):
+        sessions = [
+            self.session("zab-t1", attached=False),
+            self.session("zab-t2", attached=False, detached_at=str(int(time.time() - 9999))),
+        ]
+        self.tmux = FakeTmux(sessions)
+        cfg = {"tmux": {"detachedTimeout": 30}, "zedDb": zed_db_for(self.root, ["t1", "t2"])}
+        with mock.patch.object(zab, "_tmux", self.tmux), \
+             mock.patch.object(zab, "zed_running", return_value=True), \
+             mock.patch.object(zab.time, "sleep"), \
+             mock.patch.dict(os.environ, {"SSH_CONNECTION": ""}):
+            zab.cmd_timeout_kill("sock1", "zab-t1", 30.0, cfg)
+        self.assertIn("zab-t1", self.tmux.killed)
+        self.assertIn("zab-t2", self.tmux.killed)
+        self.assertIn("detach_token", sessions[0])
+        self.assertIn("detached_at", sessions[0])
+
+    def test_timeout_kill_keeps_a_reattached_session(self):
+        sessions = [self.session("zab-t1", attached=True)]
+        self.tmux = FakeTmux(sessions)
+        cfg = {"tmux": {"detachedTimeout": 30}, "zedDb": zed_db_for(self.root, ["t1"])}
+        with mock.patch.object(zab, "_tmux", self.tmux), \
+             mock.patch.object(zab, "zed_running", return_value=True), \
+             mock.patch.object(zab.time, "sleep"), \
+             mock.patch.dict(os.environ, {"SSH_CONNECTION": ""}):
+            zab.cmd_timeout_kill("sock1", "zab-t1", 30.0, cfg)
+        self.assertEqual(self.tmux.killed, [])
+
+    def test_timeout_kill_without_config_only_kills_own_session(self):
+        sessions = [
+            self.session("zab-t1", attached=False),
+            self.session("zab-t2", attached=False, detached_at=str(int(time.time() - 9999))),
+        ]
+        self.tmux = FakeTmux(sessions)
+        with mock.patch.object(zab, "_tmux", self.tmux), \
+             mock.patch.object(zab.time, "sleep"):
+            zab.cmd_timeout_kill("sock1", "zab-t1", 30.0)
+        self.assertEqual(self.tmux.killed, ["zab-t1"])
+
+    def test_create_session_tags_tid_and_remote(self):
+        with mock.patch.object(zab, "_tmux") as mock_tmux, mock.patch.object(zab.subprocess, "run"):
+            zab.tmux_create_session("sess1", ["bash"], socket="sock1", tid="t1", remote=True)
+        calls = [c[0] for c in mock_tmux.call_args_list]
+        self.assertIn(("sock1", "set-option", "-t", "sess1", "@zab_tid", "t1"), calls)
+        self.assertIn(("sock1", "set-option", "-t", "sess1", "@zab_remote", "1"), calls)
+
+    def test_create_session_without_tid_sets_no_tags(self):
+        with mock.patch.object(zab, "_tmux") as mock_tmux, mock.patch.object(zab.subprocess, "run"):
+            zab.tmux_create_session("sess1", ["bash"], socket="sock1")
+        calls = [c[0] for c in mock_tmux.call_args_list]
+        self.assertFalse(any("@zab_tid" in c for c in calls))
+        self.assertFalse(any("@zab_remote" in c for c in calls))
+
+    def test_launch_sweeps_and_tags_a_reused_session(self):
+        cfg = {"tmux": {"enable": True}, "agents": {}}
+        with mock.patch.object(zab.shutil, "which", return_value="/bin/tmux"), \
+             mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "tmux_has_session", return_value=True), \
+             mock.patch.object(zab, "reconcile") as mock_rec, \
+             mock.patch.object(zab, "tmux_tag") as mock_tag, \
+             mock.patch.object(zab, "tmux_attach") as mock_attach:
+            zab.cmd_launch(cfg, "/dummy/cfg.json")
+        mock_rec.assert_called_once_with(zab.TMUX_SOCKET, cfg)
+        mock_tag.assert_called_once_with("zab-t1", "t1", remote=False)
+        mock_attach.assert_called_once_with("zab-t1")
+
+    def test_launch_passes_tid_and_remote_to_create_session(self):
+        cfg = {"tmux": {"enable": True, "detachedTimeout": 30}, "agents": {}}
+        with mock.patch.object(zab.shutil, "which", return_value="/bin/tmux"), \
+             mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "tmux_has_session", return_value=False), \
+             mock.patch.object(zab, "plan_launch", return_value=("claude", ["claude"], None, {})), \
+             mock.patch.object(zab, "reconcile"), \
+             mock.patch.object(zab, "tmux_create_session") as mock_create, \
+             mock.patch.object(zab, "tmux_attach"):
+            zab.cmd_launch(cfg, "/dummy/cfg.json")
+        self.assertEqual(mock_create.call_args.kwargs["tid"], "t1")
+        self.assertFalse(mock_create.call_args.kwargs["remote"])
+
+    def test_watcher_reconciles_periodically(self):
+        calls, ticks = [], []
+
+        def fake_sleep(_secs):
+            ticks.append(1)
+            if len(ticks) > zab.WATCH_SWEEP_TICKS * 2:
+                raise StopIteration
+
+        cfg = {"tmux": {}}
+        with mock.patch.object(zab, "watch_once", return_value="s1"), \
+             mock.patch.object(zab, "reconcile", side_effect=lambda *a: calls.append(a)), \
+             mock.patch.object(zab.os, "getppid", return_value=os.getpid()), \
+             mock.patch.object(zab.time, "sleep", side_effect=fake_sleep):
+            with self.assertRaises(StopIteration):
+                zab._watch("t1", "pi-agent", lambda c, s: None, "/w", 0.0, None, os.getpid(), cfg)
+        self.assertEqual(calls, [(zab.TMUX_SOCKET, cfg)] * 3)
+
 
 if __name__ == "__main__":
     unittest.main()
