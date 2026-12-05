@@ -44,16 +44,16 @@
               install -Dm644 "$icon" "$out/''${icon#usr/}"
             done
 
-            # The packaged entry has a lowercase name, placeholder comment and category,
+            # The packaged entry has an odd name, placeholder comment and category,
             # and an absolute /opt path that does not exist here.
             mkdir -p $out/share/applications
             substitute usr/share/applications/spotube.desktop \
               $out/share/applications/spotube.desktop \
-              --replace-fail "Name=spotube" "Name=Spotube" \
               --replace-fail "Comment=Packaged desktop application" "Comment=Open source Spotify client" \
               --replace-fail "Categories=Utility;" "Categories=AudioVideo;Audio;Player;" \
               --replace-fail "Exec=/opt/spotube/spotube" "Exec=spotube"
-
+            # upstream keeps renaming the entry (spotube, Spotube Nightly)
+            sed -i 's/^Name=.*/Name=Spotube/' $out/share/applications/spotube.desktop
 
             runHook postInstall
           '';
