@@ -1,3 +1,8 @@
+[icedos.applications.protonvpn-cli]
+# Keep the Proton session in a plain-text JSON file instead of the desktop keyring,
+# so the CLI works on hosts without a keyring daemon (no Secret Service needed).
+plaintextKeyring = false
+
 [icedos.applications.protonvpn-cli.connect]
 city = ""
 country = ""

@@ -15,10 +15,13 @@
         connect
         desktop-entry
         kde
+        plaintextKeyring
         settings
         ;
     in
     {
+      plaintextKeyring = mkBoolOption { default = plaintextKeyring; };
+
       connect = {
         country = mkStrOption { default = connect.country; };
         city = mkStrOption { default = connect.city; };
@@ -74,6 +77,7 @@
           inherit (icedos.applications.protonvpn-cli)
             connect
             desktop-entry
+            plaintextKeyring
             settings
             ;
 
@@ -92,6 +96,25 @@
             ;
 
           sessionTargets = icedosLib.desktopSessionTargets config;
+
+          # Force proton.loader's json backend so nothing probes the Secret Service, and
+          # outrank vpn-rotate's plain proton-vpn-cli, which would otherwise win the profile.
+          protonvpnCli =
+            if plaintextKeyring then
+              lib.setPrio 1 (
+                pkgs.symlinkJoin {
+                  name = "proton-vpn-cli-plaintext-keyring";
+                  paths = [ pkgs.proton-vpn-cli ];
+                  nativeBuildInputs = [ pkgs.makeWrapper ];
+                  postBuild = ''
+                    mv $out/bin/protonvpn $out/bin/protonvpn.real
+                    makeWrapper $out/bin/protonvpn.real $out/bin/protonvpn \
+                      --set PROTON_LOADER_OVERRIDES "keyring=json"
+                  '';
+                }
+              )
+            else
+              pkgs.proton-vpn-cli;
 
           onOff = b: if b then "on" else "off";
 
@@ -160,7 +183,7 @@
           launcherScript = ''
             ${icedosLib.bash.exportSystemPath}
 
-            PVPN="${pkgs.proton-vpn-cli}/bin/protonvpn"
+            PVPN="${protonvpnCli}/bin/protonvpn"
             ZEN="${pkgs.zenity}/bin/zenity"
 
             action=$("$ZEN" --list --title="ProtonVPN" --column="Action" \
@@ -217,7 +240,7 @@
               substituteInPlace "$dst/metadata.json" \
                 --replace-fail '@tray@' ${lib.boolToString tray}
               substituteInPlace "$dst/contents/ui/main.qml" \
-                --replace-fail '@protonvpn@' '${pkgs.proton-vpn-cli}/bin/protonvpn' \
+                --replace-fail '@protonvpn@' '${protonvpnCli}/bin/protonvpn' \
                 --replace-fail '@favorites@' ${escapeShellArg (builtins.toJSON desktop-entry.countries)}
               runHook postInstall
             '';
@@ -269,7 +292,7 @@
           ];
 
           environment.systemPackages = with pkgs; [
-            proton-vpn-cli
+            protonvpnCli
             zenity
           ];
 
