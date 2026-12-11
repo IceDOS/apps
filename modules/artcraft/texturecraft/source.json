@@ -1,8 +1,8 @@
 {
-  "version": "0.7.2",
-  "rev": "v0.7.2",
+  "version": "0.7.3",
+  "rev": "v0.7.3",
   "hashes": {
-    "x86_64": "sha256-nOLv7FRq3fOcwIn+5VY96WJpaQrmMhf9Gz+IMjXcfjQ=",
-    "aarch64": "sha256-I++XedTe3XKY7PK1IGRNkSUYhkeP0fWib/Gy/ZgBrp0="
+    "x86_64": "sha256-9g4K/theipqOrF2PiA8eB2LATqNnM8wr1l/yvqweLU4=",
+    "aarch64": "sha256-99HvqIz5xRhqRsfvuDp9xuPJL9hON5JwX08OSsCfLkc="
   }
 }
