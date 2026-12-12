@@ -52,7 +52,6 @@ The `default` module loads whenever this repository is used. It provisions syste
 | `craft-anything` | [modules/artcraft/craft-anything/icedos.nix](modules/artcraft/craft-anything/icedos.nix) | Open-source tool to study how software works and build your own version |
 | `designcraft` | [modules/artcraft/designcraft/icedos.nix](modules/artcraft/designcraft/icedos.nix) | Open-source page layout and publishing in pure Rust |
 | `direnv` | [modules/direnv/icedos.nix](modules/direnv/icedos.nix) | Environment variable switcher based on current directory (.envrc) |
-| `effectcraft` | [modules/artcraft/effectcraft/icedos.nix](modules/artcraft/effectcraft/icedos.nix) | Open-source motion graphics and visual effects in pure Rust |
 | `figcraft` | [modules/artcraft/figcraft/icedos.nix](modules/artcraft/figcraft/icedos.nix) | Open-source UI design and prototyping tool (clean-room Figma-style) in pure Rust |
 | `flatpak` | [modules/flatpak/icedos.nix](modules/flatpak/icedos.nix) | Flatpak application sandboxing service and Flathub repository setup |
 | `gnome-control-center` | [modules/gnome-control-center/icedos.nix](modules/gnome-control-center/icedos.nix) | GNOME Control Center configuration and settings app |
