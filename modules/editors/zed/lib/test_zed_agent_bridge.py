@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
+import io
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -13,6 +15,43 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import zed_agent_bridge as zab  # noqa: E402
+
+_MODULE_ENV = {}
+_MODULE_TMP = None
+
+
+def setUpModule():
+    """Point the code's fallback state dir and every tmux socket at a throwaway dir."""
+    global _MODULE_TMP
+    _MODULE_TMP = tempfile.mkdtemp(prefix="zed-agent-bridge-test-")
+    for key, sub in (("XDG_STATE_HOME", "state"), ("TMUX_TMPDIR", "tmux")):
+        path = os.path.join(_MODULE_TMP, sub)
+        os.makedirs(path)  # tmux ignores a TMUX_TMPDIR that does not exist
+        _MODULE_ENV[key] = os.environ.get(key)
+        os.environ[key] = path
+
+
+def tearDownModule():
+    sock_dir = os.path.join(os.environ.get("TMUX_TMPDIR", ""), f"tmux-{os.getuid()}")
+    if os.path.isdir(sock_dir):
+        for name in sorted(os.listdir(sock_dir)):
+            try:
+                subprocess.run(
+                    ["tmux", "-L", name, "kill-server"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            except OSError:
+                break
+    for key, old in _MODULE_ENV.items():
+        if old is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = old
+    _MODULE_ENV.clear()
+    if _MODULE_TMP:
+        shutil.rmtree(_MODULE_TMP, ignore_errors=True)
 
 
 class TmpHome(unittest.TestCase):
@@ -31,12 +70,32 @@ class TmpHome(unittest.TestCase):
         self._env.stop()
         self._tmp.cleanup()
 
+    def log_text(self):
+        path = zab.state_dir() / "bridge.log"
+        return path.read_text() if path.exists() else ""
+
 
 class StateTest(TmpHome):
     def test_roundtrip(self):
+        before = time.time()
         zab.write_state("t1", "claude", "s1")
-        self.assertEqual(zab.read_state("t1"), {"agent": "claude", "session_id": "s1"})
         self.assertTrue((self.root / "state/icedos/zed-agent-bridge/t1.json").exists())
+        record = zab.read_state("t1")
+        self.assertEqual((record["agent"], record["session_id"]), ("claude", "s1"))
+        self.assertGreaterEqual(record["launched_at"], before)
+        self.assertLessEqual(record["launched_at"], time.time())
+
+    def test_a_new_record_is_stamped_with_a_launch_time(self):
+        # Without one a recover cannot bound its locator search, so it would adopt another thread's.
+        zab.write_state("t1", "claude", None)
+        self.assertIsInstance(zab.read_state("t1")["launched_at"], float)
+
+    def test_a_later_write_keeps_the_stored_launch_time_and_cwd(self):
+        zab.write_state("t1", "claude", "s1", launched_at=100.0, cwd="/launched")
+        zab.write_state("t1", "claude", "s2")
+        record = zab.read_state("t1")
+        self.assertEqual((record["session_id"], record["launched_at"]), ("s2", 100.0))
+        self.assertEqual(record["cwd"], "/launched")
 
     def test_missing_state_is_none(self):
         self.assertIsNone(zab.read_state("nope"))
@@ -45,6 +104,13 @@ class StateTest(TmpHome):
         zab.write_state("t1", "pi-agent", "s1")
         self.assertTrue(zab.claimed_by_other("s1", "t2"))
         self.assertFalse(zab.claimed_by_other("s1", "t1"))
+        self.assertFalse(zab.claimed_by_other("s2", "t2"))
+
+    def test_missing_session_id_claims_nothing(self):
+        zab.write_state("t1", "pi-agent", None)
+        record = zab.read_state("t1")
+        self.assertEqual((record["agent"], record["session_id"]), ("pi-agent", None))
+        self.assertFalse(zab.claimed_by_other(None, "t2"))
         self.assertFalse(zab.claimed_by_other("s2", "t2"))
 
     def test_migrates_legacy_state_dir(self):
@@ -143,12 +209,48 @@ class LocatorTest(TmpHome):
         p.write_text(json.dumps({"type": "session", "id": sid, "cwd": cwd}) + "\n")
         os.utime(p, (mtime, mtime))
 
+    def _claude(self, sid, cwd, mtime):
+        d = self.root / ".claude/projects" / zab._claude_project_dir(cwd).name
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / f"{sid}.jsonl"
+        p.write_text("{}\n")
+        os.utime(p, (mtime, mtime))
+
     def test_claude_exists(self):
         d = self.root / ".claude/projects/-home-x"
         d.mkdir(parents=True)
         (d / "s1.jsonl").write_text("{}\n")
         self.assertTrue(zab.LOCATORS["claude"]["exists"]("s1"))
         self.assertFalse(zab.LOCATORS["claude"]["exists"]("s2"))
+
+    def test_claude_project_dir_matches_claudes_mangling(self):
+        # Verified against a real ~/.claude/projects: every non-alphanumeric byte becomes "-".
+        self.assertEqual(zab._claude_project_dir("/home/ice/Projects/icedos").name, "-home-ice-Projects-icedos")
+        self.assertEqual(zab._claude_project_dir("/home/ice/.code/x").name, "-home-ice--code-x")
+        self.assertEqual(zab._claude_project_dir("/mnt/games/ssd.2/x").name, "-mnt-games-ssd-2-x")
+
+    def test_claude_latest_picks_newest_session_in_cwd_after_since(self):
+        now = time.time()
+        self._claude("s-old", "/w", now - 100)
+        self._claude("s-new", "/w", now - 5)
+        self._claude("s-other", "/p", now)
+        self.assertEqual(zab.claude_latest("/w", now - 50), "s-new")
+        self.assertEqual(zab.LOCATORS["claude"]["latest"], zab.claude_latest)
+        self.assertIsNone(zab.claude_latest("/w", now + 10))
+        self.assertIsNone(zab.claude_latest("/nowhere", now - 50))
+        self.assertTrue(zab.LOCATORS["claude"]["exists"]("s-new"))
+
+    def test_claude_latest_refuses_a_session_older_than_the_launch_time(self):
+        now = time.time()
+        self._claude("s-new", "/w", now - 5)
+        self.assertIsNone(zab.claude_latest("/w", now - 4))
+
+    def test_claude_locator_asks_for_no_launch_time_watcher(self):
+        # The hook records what claude was given; a cwd and mtime guess could only flap the record.
+        self.assertIsNone(zab.launch_watcher("claude"))
+        self.assertIs(zab.launch_watcher("pi-agent"), zab.pi_latest)
+        self.assertIsNone(zab.launch_watcher(""))
+        self.assertIsNone(zab.launch_watcher(None))
 
     def test_pi_latest_picks_newest_in_cwd_after_since(self):
         now = time.time()
@@ -326,6 +428,13 @@ PICK_CLAUDE = lambda: ("claude", ["claude"], {})
 
 
 class LaunchTest(TmpHome):
+    def setUp(self):
+        super().setUp()
+        # A real watcher forks and polls; these tests are about the decision, not the watcher.
+        self._watch = mock.patch.object(zab, "_spawn_watcher")
+        self.spawn = self._watch.start()
+        self.addCleanup(self._watch.stop)
+
     def test_no_state_asks_agent_launch(self):
         self.assertEqual(zab.plan_launch(CFG, None, FAKE_LOCATORS, PICK_CLAUDE), ("claude", ["claude"], None, {}))
 
@@ -340,6 +449,10 @@ class LaunchTest(TmpHome):
 
     def test_deleted_session_asks_agent_launch(self):
         state = {"agent": "pi-agent", "session_id": "gone"}
+        self.assertEqual(zab.plan_launch(CFG, state, FAKE_LOCATORS, PICK_CLAUDE)[1], ["claude"])
+
+    def test_missing_session_id_asks_agent_launch(self):
+        state = {"agent": "claude", "session_id": None}
         self.assertEqual(zab.plan_launch(CFG, state, FAKE_LOCATORS, PICK_CLAUDE)[1], ["claude"])
 
     def test_unknown_agent_asks_agent_launch(self):
@@ -360,6 +473,264 @@ class LaunchTest(TmpHome):
         with mock.patch.object(zab.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="")):
             self.assertEqual(zab.agent_launch_choice(), (None, None, {}))
 
+    def test_launch_records_the_agent_before_it_starts(self):
+        seen = []
+        with mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "reconcile"), \
+             mock.patch.object(zab, "plan_launch", return_value=("claude", ["claude"], None, {})), \
+             mock.patch.object(zab.os, "execvpe", side_effect=lambda *a: seen.append(zab.read_state("t1"))):
+            zab.cmd_launch(CFG, "/dummy/cfg.json")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["agent"], "claude")
+        self.assertIsNone(seen[0]["session_id"])
+        self.assertIsInstance(seen[0]["launched_at"], float)
+
+    def test_a_resume_refreshes_the_launch_time_and_cwd(self):
+        # A resume is a launch: recover bounds its search on the newest one, not the first.
+        zab.write_state("t1", "claude", "alive", launched_at=100.0, cwd="/old")
+        with mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "reconcile"), \
+             mock.patch.object(zab, "plan_launch", return_value=("claude", ["claude"], "alive", {})), \
+             mock.patch.object(zab.os, "execvpe"):
+            zab.cmd_launch(CFG, "/dummy/cfg.json")
+        record = zab.read_state("t1")
+        self.assertEqual((record["agent"], record["session_id"]), ("claude", "alive"))
+        self.assertGreater(record["launched_at"], 100.0)
+        self.assertLessEqual(record["launched_at"], time.time())
+        self.assertEqual(record["cwd"], os.getcwd())
+
+    def test_a_picker_launch_keeps_the_record_of_an_agent_the_config_dropped(self):
+        # Today's deployed config has agents={}, so every launch picks and would otherwise wipe the
+        # record. An agent missing from the config is a config problem, not a dead session.
+        zab.write_state("t1", "removed", "stored", launched_at=100.0, cwd="/old")
+        with mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "reconcile"), \
+             mock.patch.object(zab, "plan_launch", return_value=("pi-agent", ["pi-agent"], None, {})), \
+             mock.patch.object(zab.os, "execvpe") as mock_exec:
+            self.assertIsNone(zab.cmd_launch(CFG, "/dummy/cfg.json"))
+        mock_exec.assert_called_once()
+        self.assertEqual(mock_exec.call_args[0][1], ["pi-agent"])
+        record = zab.read_state("t1")
+        self.assertEqual((record["agent"], record["session_id"]), ("removed", "stored"))
+        self.assertGreater(record["launched_at"], 100.0)
+        self.assertLessEqual(record["launched_at"], time.time())
+        self.assertEqual(record["cwd"], os.getcwd())
+
+    def test_a_picker_launch_drops_a_session_the_picker_declined(self):
+        # claude is in the config, so the picker ran because that session is gone: record the pick.
+        zab.write_state("t1", "claude", "gone", launched_at=100.0)
+        with mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "reconcile"), \
+             mock.patch.object(zab, "plan_launch", return_value=("pi-agent", ["pi-agent"], None, {})), \
+             mock.patch.object(zab.os, "execvpe"):
+            zab.cmd_launch(CFG, "/dummy/cfg.json")
+        record = zab.read_state("t1")
+        self.assertEqual((record["agent"], record["session_id"]), ("pi-agent", None))
+        self.assertGreater(record["launched_at"], 100.0)
+
+    def test_a_claude_launch_spawns_no_watcher(self):
+        # The hook records the session claude was given; a cwd and mtime guess would only flap it.
+        with mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "reconcile"), \
+             mock.patch.object(zab, "plan_launch", return_value=("claude", ["claude"], None, {})), \
+             mock.patch.object(zab.os, "execvpe"):
+            zab.cmd_launch(CFG, "/dummy/cfg.json")
+        self.spawn.assert_not_called()
+
+    def test_a_pi_launch_still_spawns_a_watcher(self):
+        # pi-agent has no hook: watching its directory is the only way its session is ever recorded.
+        with mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "reconcile"), \
+             mock.patch.object(zab, "plan_launch", return_value=("pi-agent", ["pi-agent"], None, {})), \
+             mock.patch.object(zab.os, "execvpe"):
+            zab.cmd_launch(CFG, "/dummy/cfg.json")
+        self.spawn.assert_called_once()
+        self.assertIs(self.spawn.call_args[0][2], zab.pi_latest)
+
+
+RECOVER_LOCATORS = {
+    "claude": {"exists": lambda s: s == "alive", "latest": None},
+    "pi-agent": {"exists": lambda s: s.startswith("found"), "latest": lambda cwd, since: "found-1"},
+}
+
+
+class RecoverTest(TmpHome):
+    def plan(self, state, tid="t1", locators=None):
+        return zab.plan_recover(CFG, state, locators or RECOVER_LOCATORS, "/w", tid)
+
+    def test_resumes_a_live_saved_session(self):
+        self.assertEqual(
+            self.plan({"agent": "claude", "session_id": "alive"}),
+            ("claude", ["claude", "--resume", "alive"], "alive", {}),
+        )
+
+    def test_falls_back_to_the_locator_when_the_saved_session_is_gone(self):
+        self.assertEqual(
+            self.plan({"agent": "pi-agent", "session_id": "dead", "launched_at": 100}),
+            ("pi-agent", ["pi-agent", "--resume", "found-1"], "found-1", {}),
+        )
+
+    def test_locator_session_is_saved(self):
+        self.plan({"agent": "pi-agent", "session_id": None, "launched_at": 100})
+        self.assertEqual(
+            zab.read_state("t1"), {"agent": "pi-agent", "session_id": "found-1", "launched_at": 100}
+        )
+
+    def test_ignores_a_locator_session_another_thread_claimed(self):
+        zab.write_state("t2", "pi-agent", "found-1")
+        self.assertIsNone(self.plan({"agent": "pi-agent", "session_id": None, "launched_at": 100}))
+
+    def test_rejects_a_locator_session_that_does_not_exist(self):
+        locators = {"pi-agent": {"exists": lambda s: False, "latest": lambda cwd, since: "found-1"}}
+        state = {"agent": "pi-agent", "session_id": None, "launched_at": 100}
+        self.assertIsNone(self.plan(state, locators=locators))
+
+    def test_bounds_the_locator_search_at_the_launch_time(self):
+        latest = mock.Mock(return_value=None)
+        locators = {"pi-agent": {"exists": lambda s: True, "latest": latest}}
+        state = {"agent": "pi-agent", "session_id": None, "launched_at": 123.5}
+        self.assertIsNone(self.plan(state, locators=locators))
+        latest.assert_called_once_with("/w", 123.5)
+
+    def test_refuses_the_locator_without_a_launch_time(self):
+        # Without a launch time the locator would adopt another thread's session.
+        latest = mock.Mock(return_value="found-1")
+        locators = {"pi-agent": {"exists": lambda s: True, "latest": latest}}
+        self.assertIsNone(self.plan({"agent": "pi-agent", "session_id": None}, locators=locators))
+        latest.assert_not_called()
+
+    def test_uses_the_stored_launch_directory(self):
+        # A panel can have moved since the launch; the session was written where the agent ran.
+        latest = mock.Mock(return_value=None)
+        locators = {"pi-agent": {"exists": lambda s: True, "latest": latest}}
+        state = {"agent": "pi-agent", "session_id": None, "launched_at": 5.0, "cwd": "/launched"}
+        self.assertIsNone(self.plan(state, locators=locators))
+        latest.assert_called_once_with("/launched", 5.0)
+
+    def test_adoption_keeps_the_stored_launch_directory(self):
+        zab.write_state("t1", "pi-agent", None, launched_at=100.0, cwd="/launched")
+        self.plan({"agent": "pi-agent", "session_id": None, "launched_at": 100.0, "cwd": "/launched"})
+        record = zab.read_state("t1")
+        self.assertEqual((record["session_id"], record["cwd"]), ("found-1", "/launched"))
+
+    def test_refuses_another_threads_session_newer_than_a_stale_launch_time(self):
+        # A launch time that is only ever written once goes stale; the claim check must still refuse
+        # a session another thread started after it.
+        zab.write_state("t1", "pi-agent", "dead", launched_at=100.0)
+        zab.write_state("t2", "pi-agent", "found-1", launched_at=500.0)
+        self.assertIsNone(self.plan({"agent": "pi-agent", "session_id": "dead", "launched_at": 100.0}))
+
+    def test_gives_up_without_a_locator_session(self):
+        self.assertIsNone(self.plan(None))
+        self.assertIsNone(self.plan({"agent": "claude", "session_id": None}))
+        self.assertIsNone(self.plan({"agent": "removed", "session_id": "alive"}))
+        self.assertFalse((zab.state_dir() / "t1.json").exists())
+
+    def test_without_a_thread_fails_without_a_picker(self):
+        err = io.StringIO()
+        with mock.patch.object(zab, "_resolve", return_value=None), \
+             mock.patch.object(zab, "reconcile"), \
+             mock.patch.object(zab, "agent_launch_choice") as picker, \
+             mock.patch.object(zab.os, "execvpe") as mock_exec, \
+             mock.patch.object(zab.sys, "stderr", err):
+            rc = zab.cmd_launch(CFG, "/dummy/cfg.json", recover=True)
+        self.assertEqual(rc, 1)
+        self.assertEqual(err.getvalue(), "zed-agent-launch: no Zed thread here; run recover in the agent's panel\n")
+        picker.assert_not_called()
+        mock_exec.assert_not_called()
+
+    def test_without_a_session_fails_without_a_picker(self):
+        err = io.StringIO()
+        with mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "reconcile"), \
+             mock.patch.object(zab, "LOCATORS", RECOVER_LOCATORS), \
+             mock.patch.object(zab, "agent_launch_choice") as picker, \
+             mock.patch.object(zab.os, "execvpe") as mock_exec, \
+             mock.patch.object(zab.sys, "stderr", err):
+            rc = zab.cmd_launch(CFG, "/dummy/cfg.json", recover=True)
+        self.assertEqual(rc, 1)
+        self.assertEqual(err.getvalue(), "zed-agent-launch: no session to recover for this thread\n")
+        picker.assert_not_called()
+        mock_exec.assert_not_called()
+
+    def test_resumes_the_saved_session(self):
+        zab.write_state("t1", "claude", "alive")
+        with mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "reconcile"), \
+             mock.patch.object(zab, "LOCATORS", RECOVER_LOCATORS), \
+             mock.patch.object(zab, "agent_launch_choice") as picker, \
+             mock.patch.object(zab.os, "execvpe") as mock_exec:
+            zab.cmd_launch(CFG, "/dummy/cfg.json", recover=True)
+        picker.assert_not_called()
+        self.assertEqual(mock_exec.call_args[0][0], "claude")
+        self.assertEqual(mock_exec.call_args[0][1], ["claude", "--resume", "alive"])
+
+    def test_locates_a_session_the_state_never_saved(self):
+        zab.write_state("t1", "pi-agent", None, launched_at=0)
+        with mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "reconcile"), \
+             mock.patch.object(zab, "LOCATORS", RECOVER_LOCATORS), \
+             mock.patch.object(zab, "_spawn_watcher"), \
+             mock.patch.object(zab, "agent_launch_choice") as picker, \
+             mock.patch.object(zab.os, "execvpe") as mock_exec:
+            zab.cmd_launch(CFG, "/dummy/cfg.json", recover=True)
+        picker.assert_not_called()
+        self.assertEqual(mock_exec.call_args[0][1], ["pi-agent", "--resume", "found-1"])
+        record = zab.read_state("t1")
+        self.assertEqual((record["agent"], record["session_id"]), ("pi-agent", "found-1"))
+        self.assertGreater(record["launched_at"], 0)  # the launch stamps it again
+
+    def test_recover_is_logged_as_recover_not_launch(self):
+        zab.write_state("t1", "claude", "alive")
+        with mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "reconcile"), \
+             mock.patch.object(zab, "LOCATORS", RECOVER_LOCATORS), \
+             mock.patch.object(zab, "agent_launch_choice") as picker, \
+             mock.patch.object(zab.os, "execvpe"):
+            zab.cmd_launch(CFG, "/dummy/cfg.json", recover=True)
+        picker.assert_not_called()
+        log = self.log_text()
+        self.assertIn("recover tid=t1 agent=claude resume=alive", log)
+        self.assertNotIn("launch tid=t1", log)
+
+    def test_a_broken_locator_fails_cleanly(self):
+        def boom(cwd, since):
+            raise sqlite3.OperationalError("database is locked")
+
+        zab.write_state("t1", "pi-agent", None, launched_at=0.0)
+        locators = {"pi-agent": {"exists": lambda s: True, "latest": boom}}
+        err = io.StringIO()
+        with mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "reconcile"), \
+             mock.patch.object(zab, "LOCATORS", locators), \
+             mock.patch.object(zab.os, "execvpe") as mock_exec, \
+             mock.patch.object(zab.sys, "stderr", err):
+            rc = zab.cmd_launch(CFG, "/dummy/cfg.json", recover=True)
+        self.assertEqual(rc, 1)
+        # Someone typed recover in the panel: one line they can act on, and the detail in the log.
+        self.assertEqual(
+            err.getvalue(), "zed-agent-launch: recover failed: database is locked; see bridge.log\n"
+        )
+        mock_exec.assert_not_called()
+        self.assertIn("agent-launch failed: OperationalError('database is locked')", self.log_text())
+        self.assertEqual(
+            zab.read_state("t1"), {"agent": "pi-agent", "session_id": None, "launched_at": 0.0}
+        )
+
+    def test_attaches_a_live_tmux_session(self):
+        cfg = {"tmux": {"enable": True}, "agents": CFG["agents"]}
+        with mock.patch.object(zab.shutil, "which", return_value="/bin/tmux"), \
+             mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "reconcile"), \
+             mock.patch.object(zab, "tmux_has_session", return_value=True), \
+             mock.patch.object(zab, "tmux_tag"), \
+             mock.patch.object(zab, "tmux_attach", return_value=0) as mock_attach, \
+             mock.patch.object(zab, "agent_launch_choice") as picker:
+            rc = zab.cmd_launch(cfg, "/dummy/cfg.json", recover=True)
+        self.assertEqual(rc, 0)
+        mock_attach.assert_called_once_with("zab-t1")
+        picker.assert_not_called()
+
 
 class HookTest(TmpHome):
     def _hook(self, env):
@@ -369,7 +740,8 @@ class HookTest(TmpHome):
 
     def test_hook_records_session_for_own_agent(self):
         self._hook({zab.ENV_ID: "t1", zab.ENV_AGENT: "claude", zab.ENV_PID: str(os.getpid())})
-        self.assertEqual(zab.read_state("t1"), {"agent": "claude", "session_id": "s9"})
+        record = zab.read_state("t1")
+        self.assertEqual((record["agent"], record["session_id"]), ("claude", "s9"))
 
     def test_hook_ignores_unrelated_claude(self):
         self._hook({zab.ENV_ID: "t1", zab.ENV_AGENT: "claude", zab.ENV_PID: "999999999"})
@@ -382,6 +754,13 @@ class HookTest(TmpHome):
 
 
 class TmuxTest(TmpHome):
+    def setUp(self):
+        super().setUp()
+        # A real watcher forks and polls; only test_watcher_reconciles_periodically may spawn one.
+        self._watch = mock.patch.object(zab, "_spawn_watcher")
+        self._watch.start()
+        self.addCleanup(self._watch.stop)
+
     def test_name_sanitizing(self):
         self.assertEqual(zab.tmux_session_name("t1"), "zab-t1")
         self.assertEqual(zab.tmux_session_name("thread:1.2.3:abc"), "zab-thread-1-2-3-abc")
@@ -426,6 +805,7 @@ class TmuxTest(TmpHome):
     def test_tmux_disabled_path_unchanged(self):
         cfg = {"agents": {"claude": {"command": ["claude"]}}}
         with mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "reconcile"), \
              mock.patch.object(zab, "plan_launch", return_value=("claude", ["claude"], None, {})), \
              mock.patch.object(zab, "tmux_has_session") as mock_has, \
              mock.patch.object(zab.os, "execvpe") as mock_exec:
@@ -438,6 +818,7 @@ class TmuxTest(TmpHome):
     def test_tmux_enabled_without_tid_runs_execvpe(self):
         cfg = {"tmux": {"enable": True}, "agents": {"claude": {"command": ["claude"]}}}
         with mock.patch.object(zab, "_resolve", return_value=None), \
+             mock.patch.object(zab, "reconcile"), \
              mock.patch.object(zab, "plan_launch", return_value=("claude", ["claude"], None, {})), \
              mock.patch.object(zab, "tmux_has_session") as mock_has, \
              mock.patch.object(zab.os, "execvpe") as mock_exec:
@@ -449,13 +830,62 @@ class TmuxTest(TmpHome):
         cfg = {"tmux": {"enable": True}, "agents": {}}
         with mock.patch.object(zab.shutil, "which", return_value="/bin/tmux"), \
              mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "reconcile"), \
              mock.patch.object(zab, "tmux_has_session", return_value=True) as mock_has, \
+             mock.patch.object(zab, "tmux_tag"), \
              mock.patch.object(zab, "plan_launch") as mock_plan, \
              mock.patch.object(zab, "tmux_attach") as mock_attach:
             zab.cmd_launch(cfg, "/dummy/cfg.json")
         mock_has.assert_called_once_with("zab-t1")
         mock_plan.assert_not_called()
         mock_attach.assert_called_once_with("zab-t1")
+
+    def test_attach_hint_when_agent_ended(self):
+        err = io.StringIO()
+        with mock.patch.object(zab.subprocess, "run", return_value=mock.Mock(returncode=0)) as mock_run, \
+             mock.patch.object(zab, "tmux_has_session", return_value=False), \
+             mock.patch.object(zab.sys, "stderr", err):
+            res = zab.tmux_attach("zab-t1")
+        self.assertEqual(mock_run.call_args[0][0], ["tmux", "-L", zab.TMUX_SOCKET, "-f", "/dev/null", "attach", "-t", "zab-t1"])
+        self.assertEqual(res, 1)
+        self.assertEqual(err.getvalue(), "zed-agent-launch: agent exited. Resume with: zed-agent-launch recover\n")
+
+    def test_attach_quiet_when_session_survives_detach(self):
+        err = io.StringIO()
+        with mock.patch.object(zab.subprocess, "run", return_value=mock.Mock(returncode=0)), \
+             mock.patch.object(zab, "tmux_has_session", return_value=True), \
+             mock.patch.object(zab.sys, "stderr", err):
+            res = zab.tmux_attach("zab-t1")
+        self.assertEqual(res, 0)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_attach_missing_tmux_raises_oserror(self):
+        with mock.patch.object(zab.subprocess, "run", side_effect=FileNotFoundError("tmux")), \
+             mock.patch.object(zab, "tmux_has_session", return_value=True):
+            with self.assertRaises(OSError):
+                zab.tmux_attach("zab-t1")
+
+    def test_launch_returns_attach_status(self):
+        cfg = {"tmux": {"enable": True}, "agents": {}}
+        with mock.patch.object(zab.shutil, "which", return_value="/bin/tmux"), \
+             mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "reconcile"), \
+             mock.patch.object(zab, "tmux_has_session", return_value=True), \
+             mock.patch.object(zab, "tmux_tag"), \
+             mock.patch.object(zab, "tmux_attach", return_value=1) as mock_attach, \
+             mock.patch.object(zab, "plan_launch") as mock_plan:
+            res = zab.cmd_launch(cfg, "/dummy/cfg.json")
+        mock_attach.assert_called_once_with("zab-t1")
+        mock_plan.assert_not_called()
+        self.assertEqual(res, 1)
+
+    def test_main_recover_runs_launch(self):
+        cfg_path = self.root / "cfg.json"
+        cfg_path.write_text("{}")
+        with mock.patch.object(zab, "cmd_launch", return_value=0) as mock_launch:
+            res = zab.main(["--config", str(cfg_path), "recover"])
+        mock_launch.assert_called_once_with({}, str(cfg_path), recover=True)
+        self.assertEqual(res, 0)
 
     def test_write_env_mode_0600(self):
         p = zab.write_env("t1", {"FOO": "bar"})
@@ -499,8 +929,16 @@ class TmuxTest(TmpHome):
 
     def test_new_session_decision_and_env_forwarding(self):
         cfg = {"tmux": {"enable": True, "detachedTimeout": 0.05}, "agents": {}}
-        outer_env = {"PATH": "/custom/bin", "TERM": "xterm-256color", "TMUX": "stale", "TMUX_PANE": "%0", "MY_VAR": "outer_val"}
-        with mock.patch.dict(os.environ, outer_env, clear=True),              mock.patch.object(zab.shutil, "which", return_value="/bin/tmux"),              mock.patch.object(zab, "_resolve", return_value=("t1", "title")),              mock.patch.object(zab, "tmux_has_session", return_value=False),              mock.patch.object(zab, "plan_launch", return_value=("claude", ["claude"], None, {"AI_ACCOUNT": "default"})),              mock.patch.object(zab, "tmux_create_session") as mock_create,              mock.patch.object(zab, "tmux_attach") as mock_attach:
+        outer_env = {
+            "PATH": "/custom/bin",
+            "TERM": "xterm-256color",
+            "TMUX": "stale",
+            "TMUX_PANE": "%0",
+            "MY_VAR": "outer_val",
+            "HOME": str(self.root),
+            "XDG_STATE_HOME": str(self.root / "state"),
+        }
+        with mock.patch.dict(os.environ, outer_env, clear=True),              mock.patch.object(zab.shutil, "which", return_value="/bin/tmux"),              mock.patch.object(zab, "_resolve", return_value=("t1", "title")),              mock.patch.object(zab, "reconcile"),              mock.patch.object(zab, "tmux_has_session", side_effect=[False, True]),              mock.patch.object(zab, "plan_launch", return_value=("claude", ["claude"], None, {"AI_ACCOUNT": "default"})),              mock.patch.object(zab, "tmux_create_session") as mock_create,              mock.patch.object(zab, "tmux_attach") as mock_attach:
             zab.cmd_launch(cfg, "/dummy/cfg.json")
         mock_create.assert_called_once()
         args, kwargs = mock_create.call_args
@@ -525,7 +963,7 @@ class TmuxTest(TmpHome):
 
     def test_fallback_when_tmux_missing(self):
         cfg = {"tmux": {"enable": True}, "agents": {"claude": {"command": ["claude"]}}}
-        with mock.patch.object(zab.shutil, "which", return_value=None),              mock.patch.object(zab, "_resolve", return_value=("t1", "title")),              mock.patch.object(zab, "plan_launch", return_value=("claude", ["claude"], None, {})),              mock.patch.object(zab.os, "execvpe") as mock_exec:
+        with mock.patch.object(zab.shutil, "which", return_value=None),              mock.patch.object(zab, "_resolve", return_value=("t1", "title")),              mock.patch.object(zab, "reconcile"),              mock.patch.object(zab, "plan_launch", return_value=("claude", ["claude"], None, {})),              mock.patch.object(zab.os, "execvpe") as mock_exec:
             zab.cmd_launch(cfg, "/dummy/cfg.json")
         mock_exec.assert_called_once()
 
@@ -533,6 +971,7 @@ class TmuxTest(TmpHome):
         cfg = {"tmux": {"enable": True}, "agents": {"claude": {"command": ["claude"]}}}
         with mock.patch.object(zab.shutil, "which", return_value="/bin/tmux"), \
              mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
+             mock.patch.object(zab, "reconcile"), \
              mock.patch.object(zab, "tmux_has_session", return_value=False), \
              mock.patch.object(zab, "plan_launch", return_value=("claude", ["claude"], None, {})), \
              mock.patch.object(zab, "tmux_create_session", side_effect=zab.subprocess.CalledProcessError(1, "tmux")), \
@@ -544,10 +983,12 @@ class TmuxTest(TmpHome):
         cfg = {"tmux": {"enable": True}, "agents": {"claude": {"command": ["claude"]}}}
         with mock.patch.object(zab.shutil, "which", return_value="/bin/tmux"), \
              mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
-             mock.patch.object(zab, "tmux_has_session", side_effect=[False, True]), \
+             mock.patch.object(zab, "reconcile"), \
+             mock.patch.object(zab, "tmux_has_session", side_effect=[False, True, True]), \
              mock.patch.object(zab, "plan_launch", return_value=("claude", ["claude"], None, {})), \
              mock.patch.object(zab, "tmux_create_session", side_effect=zab.subprocess.CalledProcessError(1, "tmux")), \
-             mock.patch.object(zab, "tmux_attach") as mock_attach, \
+             mock.patch.object(zab, "tmux_tag"), \
+             mock.patch.object(zab, "tmux_attach", return_value=0) as mock_attach, \
              mock.patch.object(zab.os, "execvpe") as mock_exec:
             res = zab.cmd_launch(cfg, "/dummy/cfg.json")
         self.assertEqual(res, 0)
@@ -559,7 +1000,15 @@ class TmuxTest(TmpHome):
         fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with open(fd, "w") as f:
             json.dump({"CUSTOM_KEY": "custom_val", "PATH": "/usr/bin", "TERM_PROGRAM": "zed"}, f)
-        pane_env = {"TERM": "tmux-256color", "TMUX": "/tmp/sock,1,0", "TMUX_PANE": "%1", "TERM_PROGRAM": "tmux", "OLD": "drop"}
+        pane_env = {
+            "TERM": "tmux-256color",
+            "TMUX": "/tmp/sock,1,0",
+            "TMUX_PANE": "%1",
+            "TERM_PROGRAM": "tmux",
+            "OLD": "drop",
+            "HOME": str(self.root),
+            "XDG_STATE_HOME": str(self.root / "state"),
+        }
         with mock.patch.dict(os.environ, pane_env, clear=True), \
              mock.patch.object(zab.os, "execvpe") as mock_exec, \
              mock.patch.object(zab, "_spawn_watcher") as mock_watch:
@@ -577,6 +1026,18 @@ class TmuxTest(TmpHome):
             mock_watch.assert_called_once()
             mock_exec.assert_called_once_with("pi-agent", ["pi-agent", "--resume", "s1"], mock.ANY)
 
+    def test_inner_launch_spawns_no_watcher_for_claude(self):
+        with mock.patch.dict(
+                 os.environ,
+                 {"HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state")},
+                 clear=True,
+             ), \
+             mock.patch.object(zab.os, "execvpe") as mock_exec, \
+             mock.patch.object(zab, "_spawn_watcher") as mock_watch:
+            zab.cmd_inner_launch("t1", "claude", "claude", 100.0, "s1", ["claude", "--resume", "s1"])
+        mock_watch.assert_not_called()
+        mock_exec.assert_called_once()
+
     def test_main_timeout_kill_with_and_without_config(self):
         with mock.patch.object(zab, "cmd_timeout_kill", return_value=0) as mock_tk:
             zab.main(["timeout-kill", "--socket", "s1", "--session", "sess1", "--delay", "5.0"])
@@ -588,7 +1049,12 @@ class TmuxTest(TmpHome):
 
     def test_inner_launch_missing_env_file_keeps_env_and_execs(self):
         missing_file = self.root / "nonexistent.env"
-        with mock.patch.dict(os.environ, {"INHERITED": "yes"}, clear=True), \
+        with mock.patch.dict(
+                 os.environ,
+                 {"INHERITED": "yes", "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state")},
+                 clear=True,
+             ), \
+             mock.patch.object(zab, "_spawn_watcher"), \
              mock.patch.object(zab.os, "execvpe") as mock_exec:
             zab.cmd_inner_launch("t1", "pi-agent", None, 100.0, "s1", ["pi-agent"], env_file=str(missing_file))
             self.assertEqual(os.environ["INHERITED"], "yes")
@@ -869,7 +1335,7 @@ class ReconcileTest(TmpHome):
         cfg = {"tmux": {"enable": True, "detachedTimeout": 30}, "agents": {}}
         with mock.patch.object(zab.shutil, "which", return_value="/bin/tmux"), \
              mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
-             mock.patch.object(zab, "tmux_has_session", return_value=False), \
+             mock.patch.object(zab, "tmux_has_session", side_effect=[False, True]), \
              mock.patch.object(zab, "plan_launch", return_value=("claude", ["claude"], None, {})), \
              mock.patch.object(zab, "reconcile"), \
              mock.patch.object(zab, "tmux_create_session") as mock_create, \

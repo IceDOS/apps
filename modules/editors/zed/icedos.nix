@@ -164,7 +164,7 @@
                 tmux
                 zedDb
                 ;
-              agents = config.icedos.ai-tools.agent-launch.agents or { };
+              agents = config.icedos.ai-tools.integrations.agent-launch.agents;
             }
           );
 
@@ -183,7 +183,10 @@
             bridgeBin
             # Zed's terminal_init_command takes a bare program name.
             (pkgs.writeShellScriptBin "zed-agent-launch" ''
-              exec zed-agent-bridge launch
+              case "''${1:-}" in
+                recover) exec zed-agent-bridge recover ;;
+                *) exec zed-agent-bridge launch ;;
+              esac
             '')
           ];
 

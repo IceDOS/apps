@@ -71,14 +71,36 @@ def read_state(tid: str) -> dict | None:
         return None
 
 
-def write_state(tid: str, agent: str, session_id: str) -> None:
+def write_state(
+    tid: str,
+    agent: str,
+    session_id: str | None,
+    *,
+    launched_at: float | None = None,
+    cwd: str | None = None,
+) -> None:
+    """Record a thread's agent and session. An omitted launch time or cwd keeps the stored one."""
     state_dir().mkdir(parents=True, exist_ok=True)
+    old = read_state(tid) or {}
+    if launched_at is None:
+        # Keep the launch time a recover needs to bound its search for the session.
+        launched_at = old.get("launched_at")
+    if launched_at is None:
+        # A record with no launch time cannot bound that search, so a new one is stamped now.
+        launched_at = time.time()
+    if cwd is None:
+        cwd = old.get("cwd")
+    record = {"agent": agent, "session_id": session_id, "launched_at": launched_at}
+    if cwd is not None:
+        record["cwd"] = cwd
     tmp = state_dir() / f"{tid}.json.tmp"
-    tmp.write_text(json.dumps({"agent": agent, "session_id": session_id}))
+    tmp.write_text(json.dumps(record))
     tmp.replace(state_dir() / f"{tid}.json")
 
 
-def claimed_by_other(session_id: str, tid: str) -> bool:
+def claimed_by_other(session_id: str | None, tid: str) -> bool:
+    if session_id is None:
+        return False
     for path in state_dir().glob("*.json"):
         if path.stem == tid:
             continue
@@ -199,6 +221,26 @@ def emit_tty_title(title: str) -> None:
 
 def claude_exists(sid: str) -> bool:
     return any(Path.home().glob(f".claude/projects/*/{sid}.jsonl"))
+
+
+def _claude_project_dir(cwd: str) -> Path:
+    # Claude Code names its project directory after the cwd with every non-alphanumeric byte as "-".
+    return Path.home() / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd)
+
+
+def claude_latest(cwd: str, since: float) -> str | None:
+    # The session id is the file stem: ~/.claude/projects/<project>/<session>.jsonl
+    project = _claude_project_dir(cwd)
+    best = None
+    for path in project.glob("*.jsonl"):
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if mtime < since or (best and mtime <= best[0]):
+            continue
+        best = (mtime, path.stem)
+    return best[1] if best else None
 
 
 def _pi_dir() -> Path:
@@ -357,7 +399,9 @@ def opencode_latest(cwd: str, since: float) -> str | None:
 
 
 LOCATORS = {
-    "claude": {"exists": claude_exists, "latest": None},
+    # Claude's own SessionStart hook records the session Claude was given, so a launch-time watcher
+    # could only guess: a cwd and mtime guess can latch a session started by hand in the same place.
+    "claude": {"exists": claude_exists, "latest": claude_latest, "watch": False},
     "pi-agent": {"exists": pi_exists, "latest": pi_latest},
     "antigravity": {"exists": agy_exists, "latest": agy_latest},
     "opencode": {"exists": opencode_exists, "latest": opencode_latest},
@@ -366,6 +410,12 @@ LOCATORS = {
 
 # Locators that can read the session from the launched process instead of guessing by cwd and time.
 OWNED = {agy_latest: agy_owned}
+
+
+def launch_watcher(locator: str | None):
+    """The launch-time watcher a locator asks for, if any: None when a hook records the session."""
+    entry = LOCATORS.get(locator) if locator else None
+    return entry.get("latest") if entry and entry.get("watch", True) else None
 
 
 def watch_once(tid, agent, latest, cwd, since, current, exact=False):
@@ -387,6 +437,10 @@ def agent_launch_choice() -> tuple[str | None, list[str] | None, dict]:
     return choice["agent"], choice["argv"], choice.get("env", {})
 
 
+def _resume_argv(agent: dict, sid: str) -> list[str]:
+    return list(agent.get("command", [])) + [arg.replace("{id}", sid) for arg in agent.get("resumeArgs", [])]
+
+
 def plan_launch(cfg, state, locators, picker=agent_launch_choice):
     agents = cfg.get("agents", {})
     if state and state.get("agent") in agents:
@@ -394,10 +448,32 @@ def plan_launch(cfg, state, locators, picker=agent_launch_choice):
         locator = locators.get(agent.get("locator"))
         sid = state.get("session_id")
         if sid and locator and locator["exists"](sid):
-            resume = [arg.replace("{id}", sid) for arg in agent.get("resumeArgs", [])]
-            return state["agent"], list(agent.get("command", [])) + resume, sid, {}
+            return state["agent"], _resume_argv(agent, sid), sid, {}
     name, argv, env = picker()
     return name, argv, None, env
+
+
+def plan_recover(cfg, state, locators, cwd: str, tid: str):
+    """Resume the recorded session, else the recorded agent's newest one in this directory; never picks."""
+    name = (state or {}).get("agent")
+    agent = cfg.get("agents", {}).get(name) if name else None
+    locator = locators.get(agent.get("locator")) if agent else None
+    if not locator:
+        return None
+    sid = (state or {}).get("session_id")
+    launched_at = (state or {}).get("launched_at")
+    if not (sid and locator["exists"](sid)):
+        latest = locator.get("latest")
+        # Without a launch time the locator cannot tell this thread's session from another thread's.
+        if not latest or launched_at is None:
+            return None
+        # Prefer the directory the agent was launched in; the panel may have moved since.
+        sid = latest((state or {}).get("cwd") or cwd, launched_at)
+        if not sid or not locator["exists"](sid) or claimed_by_other(sid, tid):
+            return None
+        write_state(tid, name, sid, launched_at=launched_at)
+        log(f"recover tid={tid} agent={name} resume={sid} from locator")
+    return name, _resume_argv(agent, sid), sid, {}
 
 
 def _has_ancestor(pid: int, depth: int = 6) -> bool:
@@ -632,8 +708,15 @@ def tmux_has_session(session: str, socket: str = TMUX_SOCKET) -> bool:
     return res.returncode == 0
 
 
-def tmux_attach(session: str, socket: str = TMUX_SOCKET) -> None:
-    os.execvp("tmux", ["tmux", "-L", socket, "-f", "/dev/null", "attach", "-t", session])
+def tmux_attach(session: str, socket: str = TMUX_SOCKET) -> int:
+    """Attach in a child, then report an agent exit the terminal would only show as "[exited]"."""
+    status = subprocess.run(["tmux", "-L", socket, "-f", "/dev/null", "attach", "-t", session]).returncode
+    if tmux_has_session(session, socket):
+        return 0  # still there, so the client was only detached
+    sys.stderr.write("zed-agent-launch: agent exited. Resume with: zed-agent-launch recover\n")
+    sys.stderr.flush()
+    # tmux attach exits 0 even for a session that died, so a gone session is the only signal.
+    return status or 1
 
 
 def tmux_create_session(
@@ -756,13 +839,13 @@ def cmd_inner_launch(
     os.environ[ENV_PID] = str(os.getpid())
     os.environ[ENV_ID] = tid
     os.environ[ENV_AGENT] = agent
-    latest = LOCATORS.get(locator, {}).get("latest") if locator else None
+    latest = launch_watcher(locator)
     if latest:
         _spawn_watcher(tid, agent, latest, os.getcwd(), since, sid, cfg or None)
     os.execvpe(cmd_argv[0], cmd_argv, os.environ)
 
 
-def cmd_launch(cfg: dict, cfg_path: str) -> int:
+def cmd_launch(cfg: dict, cfg_path: str, recover: bool = False) -> int:
     since = time.time() - 1
     try:
         reconcile(TMUX_SOCKET, cfg)
@@ -776,6 +859,10 @@ def cmd_launch(cfg: dict, cfg_path: str) -> int:
     except Exception as e:  # noqa: BLE001 - never block the agent
         log(f"resolve failed: {e!r}")
     tid = resolved[0] if resolved else None
+    if recover and not tid:
+        sys.stderr.write("zed-agent-launch: no Zed thread here; run recover in the agent's panel\n")
+        sys.stderr.flush()
+        return 1
 
     tmux_cfg = cfg.get("tmux", {})
     use_tmux = bool(tid and tmux_cfg.get("enable") and shutil.which("tmux"))
@@ -786,20 +873,50 @@ def cmd_launch(cfg: dict, cfg_path: str) -> int:
             if tmux_has_session(session):
                 log(f"attach tid={tid} session={session}")
                 tmux_tag(session, tid, remote=bool(remote_target(cfg)))
-                tmux_attach(session)
-                return 0
+                return tmux_attach(session)
         except OSError as e:
             log(f"tmux attach failed, falling back to direct exec: {e!r}")
             use_tmux = False
 
     try:
-        name, argv, sid, picked_env = plan_launch(cfg, read_state(tid) if tid else None, LOCATORS)
-    except (OSError, ValueError, KeyError) as e:
+        state = read_state(tid) if tid else None
+        if recover:
+            plan = plan_recover(cfg, state, LOCATORS, os.getcwd(), tid)
+            if not plan:
+                sys.stderr.write("zed-agent-launch: no session to recover for this thread\n")
+                sys.stderr.flush()
+                return 1
+        else:
+            plan = plan_launch(cfg, state, LOCATORS)
+        name, argv, sid, picked_env = plan
+    except (OSError, ValueError, KeyError, sqlite3.Error) as e:
         log(f"agent-launch failed: {e!r}")
+        if recover:
+            # Someone typed recover in the panel: one line they can act on, not a traceback.
+            sys.stderr.write(f"zed-agent-launch: recover failed: {e}; see bridge.log\n")
+            sys.stderr.flush()
         return 1
     if not name or not argv:
         return 0
-    log(f"launch tid={tid} agent={name} resume={sid}")
+    log(f"{'recover' if recover else 'launch'} tid={tid} agent={name} resume={sid}")
+    # Stamp every launch, resumed or picked: recover bounds its locator search on this time and looks
+    # for the session where the agent ran. Read the record afresh, plan_recover may have just written.
+    if tid:
+        try:
+            stored = read_state(tid) or {}
+            if sid is not None:
+                write_state(tid, name, sid, launched_at=since, cwd=os.getcwd())
+            elif stored.get("agent") and stored["agent"] not in cfg.get("agents", {}):
+                # The picker ran because the config dropped the stored agent, not because its session
+                # died: keep that record and refresh only what this launch knows.
+                write_state(
+                    tid, stored["agent"], stored.get("session_id"), launched_at=since, cwd=os.getcwd()
+                )
+            else:
+                # Record the agent before it starts: an early crash leaves no session id to save.
+                write_state(tid, name, None, launched_at=since, cwd=os.getcwd())
+        except OSError as e:
+            log(f"state write failed: {e!r}")
 
     env = dict(os.environ)
     env.update(picked_env)
@@ -829,14 +946,12 @@ def cmd_launch(cfg: dict, cfg_path: str) -> int:
                 tid=tid,
                 remote=bool(remote_target(cfg)),
             )
-            tmux_attach(session)
-            return 0
+            return tmux_attach(session)
         except Exception as e:
             if tmux_has_session(session):
                 log(f"session {session} exists after creation failure, attaching: {e!r}")
                 try:
-                    tmux_attach(session)
-                    return 0
+                    return tmux_attach(session)
                 except OSError as ae:
                     log(f"tmux attach failed: {ae!r}")
             try:
@@ -848,7 +963,7 @@ def cmd_launch(cfg: dict, cfg_path: str) -> int:
     if tid:
         env[ENV_PID] = str(os.getpid())
         locator = cfg.get("agents", {}).get(name, {}).get("locator", "")
-        latest = LOCATORS.get(locator, {}).get("latest")
+        latest = launch_watcher(locator)
         if latest:
             _spawn_watcher(tid, name, latest, os.getcwd(), since, sid)
     os.execvpe(argv[0], argv, env)
@@ -873,6 +988,7 @@ def main(argv: list[str]) -> int:
     resolve = sub.add_parser("resolve")
     resolve.add_argument("--timeout", type=float, default=3.0)
     sub.add_parser("launch")
+    sub.add_parser("recover")
     sub.add_parser("claude-hook")
     inner = sub.add_parser("inner-launch")
     inner.add_argument("--tid", required=True)
@@ -892,7 +1008,7 @@ def main(argv: list[str]) -> int:
         try:
             cfg = json.loads(Path(args.config).read_text())
         except (OSError, ValueError):
-            if args.cmd in ("resolve", "launch"):
+            if args.cmd in ("resolve", "launch", "recover"):
                 raise
     if args.cmd == "claude-hook":
         return claude_hook(sys.stdin)
@@ -906,10 +1022,10 @@ def main(argv: list[str]) -> int:
             args.tid, args.agent, args.locator, args.since, args.sid, cmd_argv, env_file=args.env_file, cfg=cfg
         )
     if not args.config:
-        parser.error("--config is required for resolve and launch")
+        parser.error("--config is required for resolve, launch and recover")
     if args.cmd == "resolve":
         return cmd_resolve(cfg, args.timeout)
-    return cmd_launch(cfg, args.config)
+    return cmd_launch(cfg, args.config, recover=args.cmd == "recover")
 
 
 if __name__ == "__main__":
