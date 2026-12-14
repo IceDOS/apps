@@ -35,7 +35,7 @@ let
 
   # Minimal config; state lands under the redirected XDG_CONFIG_HOME.
   # audio_sink = null-sink; system_tray = false (no libnotify on the private bus).
-  sunshineConf = pkgs.writeText "sunshine-headless.conf" (''
+  sunshineConf = pkgs.writeText "sunshine-headless.conf" ''
     sunshine_name=${name}
     port=${toString port}
     # Left out when auto: Sunshine then follows the client's reported pad type.
@@ -49,7 +49,7 @@ let
     audio_sink=sunshine-headless-sink
     system_tray=false
     file_apps=${appsJson}
-  '');
+  '';
 
   # Post-start: confirm the configured encoder actually initialized and surface the selected
   # encoder + GPU in the journal, so a dead stream has a root cause. Best-effort, exits 0.

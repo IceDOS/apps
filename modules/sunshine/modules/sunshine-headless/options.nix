@@ -5,7 +5,6 @@ let
     mkAttrsOfOption
     mkBoolOption
     mkEnumOption
-    mkFloatBetweenOption
     mkIntBetweenOption
     mkLinesOption
     mkListOption

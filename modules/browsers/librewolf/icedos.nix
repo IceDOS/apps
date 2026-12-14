@@ -34,7 +34,7 @@
           ) "${package}/bin/librewolf";
 
           home-manager.sharedModules = [
-            ({
+            {
               programs.librewolf = {
                 enable = true;
                 inherit package;
@@ -69,7 +69,7 @@
               };
 
               stylix.targets.librewolf.profileNames = [ "default" ];
-            })
+            }
           ];
 
           icedos.system.tips.list = [

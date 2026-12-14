@@ -1,5 +1,4 @@
 {
-  config,
   icedosLib,
   lib,
   ...
@@ -11,7 +10,7 @@
   };
 
   outputs.nixosModules =
-    { inputs, ... }:
+    { ... }:
     [
       (
         {
@@ -24,7 +23,7 @@
         let
           cfg = config.icedos.applications.sunshine-headless;
 
-          inherit (lib) mkIf mkMerge;
+          inherit (lib) mkIf;
 
           isolateVirtualControllers = cfg.session.controllers.isolateVirtual;
           port = cfg.session.sunshine.port;
