@@ -248,7 +248,7 @@ class LocatorTest(TmpHome):
     def test_claude_locator_asks_for_no_launch_time_watcher(self):
         # The hook records what claude was given; a cwd and mtime guess could only flap the record.
         self.assertIsNone(zab.launch_watcher("claude"))
-        self.assertIs(zab.launch_watcher("pi-agent"), zab.pi_latest)
+        self.assertIsNone(zab.launch_watcher("pi-agent"))
         self.assertIsNone(zab.launch_watcher(""))
         self.assertIsNone(zab.launch_watcher(None))
 
@@ -537,15 +537,14 @@ class LaunchTest(TmpHome):
             zab.cmd_launch(CFG, "/dummy/cfg.json")
         self.spawn.assert_not_called()
 
-    def test_a_pi_launch_still_spawns_a_watcher(self):
-        # pi-agent has no hook: watching its directory is the only way its session is ever recorded.
+    def test_a_pi_launch_spawns_no_watcher(self):
+        # Two pi threads launched together in one cwd swapped sessions under the cwd and mtime guess.
         with mock.patch.object(zab, "_resolve", return_value=("t1", "title")), \
              mock.patch.object(zab, "reconcile"), \
              mock.patch.object(zab, "plan_launch", return_value=("pi-agent", ["pi-agent"], None, {})), \
              mock.patch.object(zab.os, "execvpe"):
             zab.cmd_launch(CFG, "/dummy/cfg.json")
-        self.spawn.assert_called_once()
-        self.assertIs(self.spawn.call_args[0][2], zab.pi_latest)
+        self.spawn.assert_not_called()
 
 
 RECOVER_LOCATORS = {
@@ -733,10 +732,10 @@ class RecoverTest(TmpHome):
 
 
 class HookTest(TmpHome):
-    def _hook(self, env):
+    def _hook(self, env, agent="claude"):
         import io
         with mock.patch.dict(os.environ, env):
-            return zab.claude_hook(io.StringIO(json.dumps({"session_id": "s9"})))
+            return zab.session_hook(io.StringIO(json.dumps({"session_id": "s9"})), agent)
 
     def test_hook_records_session_for_own_agent(self):
         self._hook({zab.ENV_ID: "t1", zab.ENV_AGENT: "claude", zab.ENV_PID: str(os.getpid())})
@@ -750,6 +749,11 @@ class HookTest(TmpHome):
     def test_hook_ignores_other_agent(self):
         self._hook({zab.ENV_ID: "t1", zab.ENV_AGENT: "pi-agent", zab.ENV_PID: str(os.getpid())})
         self.assertIsNone(zab.read_state("t1"))
+
+    def test_pi_hook_records_pi_session(self):
+        self._hook({zab.ENV_ID: "t1", zab.ENV_AGENT: "pi-agent", zab.ENV_PID: str(os.getpid())}, "pi-agent")
+        record = zab.read_state("t1")
+        self.assertEqual((record["agent"], record["session_id"]), ("pi-agent", "s9"))
 
 
 
@@ -1012,7 +1016,7 @@ class TmuxTest(TmpHome):
         with mock.patch.dict(os.environ, pane_env, clear=True), \
              mock.patch.object(zab.os, "execvpe") as mock_exec, \
              mock.patch.object(zab, "_spawn_watcher") as mock_watch:
-            zab.cmd_inner_launch("t1", "pi-agent", "pi-agent", 100.0, "s1", ["pi-agent", "--resume", "s1"], env_file=str(env_file))
+            zab.cmd_inner_launch("t1", "antigravity", "antigravity", 100.0, "s1", ["agy", "--resume", "s1"], env_file=str(env_file))
             self.assertFalse(env_file.exists())
             self.assertEqual(os.environ["CUSTOM_KEY"], "custom_val")
             self.assertEqual(os.environ["TERM"], "tmux-256color")
@@ -1022,9 +1026,9 @@ class TmuxTest(TmpHome):
             self.assertNotIn("OLD", os.environ)
             self.assertEqual(os.environ[zab.ENV_PID], str(os.getpid()))
             self.assertEqual(os.environ[zab.ENV_ID], "t1")
-            self.assertEqual(os.environ[zab.ENV_AGENT], "pi-agent")
+            self.assertEqual(os.environ[zab.ENV_AGENT], "antigravity")
             mock_watch.assert_called_once()
-            mock_exec.assert_called_once_with("pi-agent", ["pi-agent", "--resume", "s1"], mock.ANY)
+            mock_exec.assert_called_once_with("agy", ["agy", "--resume", "s1"], mock.ANY)
 
     def test_inner_launch_spawns_no_watcher_for_claude(self):
         with mock.patch.dict(

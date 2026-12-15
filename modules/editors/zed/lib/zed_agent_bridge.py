@@ -402,7 +402,8 @@ LOCATORS = {
     # Claude's own SessionStart hook records the session Claude was given, so a launch-time watcher
     # could only guess: a cwd and mtime guess can latch a session started by hand in the same place.
     "claude": {"exists": claude_exists, "latest": claude_latest, "watch": False},
-    "pi-agent": {"exists": pi_exists, "latest": pi_latest},
+    # pi's session_start extension reports its session: two pi threads in one cwd swap under a guess.
+    "pi-agent": {"exists": pi_exists, "latest": pi_latest, "watch": False},
     "antigravity": {"exists": agy_exists, "latest": agy_latest},
     "opencode": {"exists": opencode_exists, "latest": opencode_latest},
 }
@@ -491,21 +492,21 @@ def _has_ancestor(pid: int, depth: int = 6) -> bool:
     return False
 
 
-def claude_hook(stdin) -> int:
+def session_hook(stdin, agent: str) -> int:
     try:
         tid = os.environ.get(ENV_ID)
         pid = os.environ.get(ENV_PID, "")
-        if not tid or os.environ.get(ENV_AGENT) != "claude" or not pid.isdigit():
+        if not tid or os.environ.get(ENV_AGENT) != agent or not pid.isdigit():
             return 0
-        # A claude started by hand inside the thread inherits the env but isn't our process.
+        # An agent started by hand inside the thread inherits the env but isn't our process.
         if not _has_ancestor(int(pid)):
             return 0
         sid = json.load(stdin).get("session_id")
         if sid:
-            write_state(tid, "claude", sid)
-            log(f"{tid}: claude session {sid}")
-    except Exception as e:  # noqa: BLE001 - a hook must never break Claude
-        log(f"claude-hook failed: {e!r}")
+            write_state(tid, agent, sid)
+            log(f"{tid}: {agent} session {sid}")
+    except Exception as e:  # noqa: BLE001 - a hook must never break the agent
+        log(f"{agent} hook failed: {e!r}")
     return 0
 
 
@@ -990,6 +991,7 @@ def main(argv: list[str]) -> int:
     sub.add_parser("launch")
     sub.add_parser("recover")
     sub.add_parser("claude-hook")
+    sub.add_parser("pi-hook")
     inner = sub.add_parser("inner-launch")
     inner.add_argument("--tid", required=True)
     inner.add_argument("--agent", required=True)
@@ -1011,7 +1013,9 @@ def main(argv: list[str]) -> int:
             if args.cmd in ("resolve", "launch", "recover"):
                 raise
     if args.cmd == "claude-hook":
-        return claude_hook(sys.stdin)
+        return session_hook(sys.stdin, "claude")
+    if args.cmd == "pi-hook":
+        return session_hook(sys.stdin, "pi-agent")
     if args.cmd == "timeout-kill":
         return cmd_timeout_kill(args.socket, args.session, args.delay, cfg)
     if args.cmd == "inner-launch":
