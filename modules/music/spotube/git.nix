@@ -88,7 +88,13 @@
         '';
 
         gradlePlugin = fetchSpotubeRepo "gradle-plugin" source.gradlePlugin;
-        vlcjBundler = fetchSpotubeRepo "vlcj-bundler-gradle-plugin" source.vlcjBundler;
+        # Upstream dropped the vlcj bundler when desktop audio moved to a Rust engine; pins
+        # that predate the switch still carry it.
+        vlcjBundler =
+          if source ? vlcjBundler then
+            fetchSpotubeRepo "vlcj-bundler-gradle-plugin" source.vlcjBundler
+          else
+            null;
 
         # Upstream's deb step runs electron-builder through npx, which needs npm at build
         # time. This stops at the app image and lays out the same tree the deb holds, so the
@@ -106,10 +112,18 @@
             hash = source.cargoHash;
           };
 
+          # cpal's ALSA host probes alsa through pkg-config at cargo build time.
+          buildInputs = [ final.alsa-lib ];
+
+          # cargoSetupHook points aws-lc-sys at a system AWS-LC, which nixpkgs' rustPlatform
+          # crate overrides would supply. Gradle runs cargo directly, so build the bundled one.
+          dontCargoUseSystemLibs = true;
+
           nativeBuildInputs = [
             gradle
             jdk
             final.imagemagick
+            final.pkg-config
             final.rustPlatform.cargoSetupHook
             final.rustc
           ];
@@ -173,7 +187,9 @@
             ln -sfn ${rustShims}/bin "$HOME/.cargo/bin"
 
             gradleFlagsArray+=(-Dmaven.repo.local="$NIX_BUILD_TOP/m2")
-            for plugin in gradle-plugin:${gradlePlugin} vlcj-bundler:${vlcjBundler}; do
+            for plugin in gradle-plugin:${gradlePlugin}${
+              lib.optionalString (vlcjBundler != null) " vlcj-bundler:${vlcjBundler}"
+            }; do
               dir="$NIX_BUILD_TOP/''${plugin%%:*}"
               cp -r "''${plugin#*:}" "$dir"
               chmod -R u+w "$dir"

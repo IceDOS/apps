@@ -130,17 +130,21 @@ update_git() {
     || error "could not read libs.versions.toml at $rev"
 
   # The plugins are not published, so each is pinned to the commit carrying the version
-  # spotube asks for; a new commit there counts as a change.
-  local gradle_plugin_version vlcj_bundler_version gradle_plugin vlcj_bundler
+  # spotube asks for; a new commit there counts as a change. The vlcj bundler is optional:
+  # upstream dropped it when desktop audio moved to the Rust engine.
+  local gradle_plugin_version vlcj_bundler_version gradle_plugin vlcj_bundler="" vlcj_rev=""
   gradle_plugin_version=$(echo "$toml" | grep -oP '^spotube-gradle\s*=\s*"\K[^"]+' || true)
   vlcj_bundler_version=$(echo "$toml" | grep -oP '^vlcjBundler\s*=\s*"\K[^"]+' || true)
-  require_nonempty "spotube plugin versions" "$gradle_plugin_version" "$vlcj_bundler_version"
+  require_nonempty "spotube plugin versions" "$gradle_plugin_version"
   gradle_plugin=$(github_pin gradle-plugin "$gradle_plugin_version")
-  vlcj_bundler=$(github_pin vlcj-bundler-gradle-plugin "$vlcj_bundler_version")
+  if [ -n "$vlcj_bundler_version" ]; then
+    vlcj_bundler=$(github_pin vlcj-bundler-gradle-plugin "$vlcj_bundler_version")
+    vlcj_rev=$(jq -r .rev <<<"$vlcj_bundler")
+  fi
 
   if [ "$rev" = "$(read_pin "$GIT_PIN" .rev)" ] \
     && [ "$(jq -r .rev <<<"$gradle_plugin")" = "$(read_pin "$GIT_PIN" .gradlePlugin.rev)" ] \
-    && [ "$(jq -r .rev <<<"$vlcj_bundler")" = "$(read_pin "$GIT_PIN" .vlcjBundler.rev)" ]; then
+    && [ "$vlcj_rev" = "$(read_pin "$GIT_PIN" .vlcjBundler.rev)" ]; then
     info "  Already up to date"
     return
   fi
@@ -246,7 +250,7 @@ else: print(int(float(s)))
     --arg bindgenCargoHash "$bindgen_cargo_hash" \
     --arg gradleVersion "$gradle_version" --arg gradleHash "$gradle_hash" \
     --arg composeWebview "$webview_version" \
-    --argjson gradlePlugin "$gradle_plugin" --argjson vlcjBundler "$vlcj_bundler" \
+    --argjson gradlePlugin "$gradle_plugin" --argjson vlcjBundler "${vlcj_bundler:-null}" \
     '{
       version: $version,
       rev: $rev,
@@ -256,9 +260,8 @@ else: print(int(float(s)))
       composeWebview: $composeWebview,
       gradle: {version: $gradleVersion, hash: $gradleHash},
       uniffiBindgen: {version: $bindgenVersion, hash: $bindgenHash, cargoHash: $bindgenCargoHash},
-      gradlePlugin: $gradlePlugin,
-      vlcjBundler: $vlcjBundler
-    }' | write_pin "$GIT_PIN"
+      gradlePlugin: $gradlePlugin
+    } + (if $vlcjBundler then {vlcjBundler: $vlcjBundler} else {} end)' | write_pin "$GIT_PIN"
 
   info "  Pin: $(jq -c . "$GIT_PIN")"
 
