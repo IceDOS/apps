@@ -1,8 +1,8 @@
 {
-  "version": "2026-12-18-4b573c9",
-  "rev": "4b573c98260a47893aa5dbf9c3429e1861048488",
-  "hash": "sha256-HE+m0FQAJfjWiueA8CKqpdFIEwLpbdfuXARRJ+YsG9c=",
-  "cargoHash": "sha256-2BkRcQMhS9g6DwKs1PcEjFsh/aY8026S5Fck5UM1l68=",
+  "version": "2026-12-20-71f99c8",
+  "rev": "71f99c817bbcfd8c1d14ef5a173f7b6b2ad93ae8",
+  "hash": "sha256-tr9QIu2/6dG/6zR4WwSz3iQFCeTR2m3fR75+0sI18RA=",
+  "cargoHash": "sha256-QkVM3SyTw88nLIo+IRwV1cvRNAr5VgNnSRYVmk5JHxs=",
   "androidPlatform": "37.0",
   "composeWebview": "1.0.3",
   "gradle": {
@@ -17,9 +17,5 @@
   "gradlePlugin": {
     "rev": "2a294e4c89434c9db745141d0153443879e09d5e",
     "hash": "sha256-tLBlhLBlsM39nsQOdWU1uSVTabUUpQ62rCeQ7kdiA98="
-  },
-  "vlcjBundler": {
-    "rev": "132740edaac6baa4b5c6fcc26b7c6562425ae9e9",
-    "hash": "sha256-MhNSTjbUKMUwieEncpzHcTG5RvB9MxDv24fptUcKZcw="
   }
 }
