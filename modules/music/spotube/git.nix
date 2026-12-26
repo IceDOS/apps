@@ -81,6 +81,21 @@
             cp ${uniffiBindgen}/bin/gobley-uniffi-bindgen "$root/bin/"
             exit 0
           fi
+          # Cargo 1.100 moved build-script output to run/stdout; gobley 0.3.7 still reads ../output.
+          if [ "$1" = rustc ]; then
+            tmp="$(mktemp)"
+            trap 'rm -f "$tmp"' EXIT
+            ${final.cargo}/bin/cargo "$@" >"$tmp"
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
+              while IFS= read -r out_dir; do
+                unit="$(dirname "$out_dir")"
+                [ -e "$unit/output" ] || [ ! -f "$unit/run/stdout" ] || ln -s run/stdout "$unit/output"
+              done < <(${final.jq}/bin/jq -Rr 'fromjson? | select(.reason == "build-script-executed") | .out_dir // empty' "$tmp")
+            fi
+            cat "$tmp"
+            exit "$rc"
+          fi
           exec ${final.cargo}/bin/cargo "$@"
           EOF
 
