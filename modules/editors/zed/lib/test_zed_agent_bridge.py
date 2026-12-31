@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import contextlib
 import io
 import json
 import os
@@ -356,6 +357,36 @@ class LocatorTest(TmpHome):
         self.assertTrue(zab.LOCATORS["opencode"]["exists"]("s-old"))
         self.assertTrue(zab.LOCATORS["opencode"]["exists"]("s-child"))
         self.assertFalse(zab.LOCATORS["opencode"]["exists"]("nope"))
+
+    def test_opencode_account_sessions(self):
+        accounts = self.root / "state/icedos/ai-accounts/opencode"
+        now = time.time()
+        for path, rows in (
+            (self.root / ".local/share/opencode", [("s-main", now - 20)]),
+            (accounts / "work", [("s-work", now - 5)]),
+            (accounts / "home", [("s-home", now - 10)]),
+            (accounts / "broken", None),
+        ):
+            path.mkdir(parents=True)
+            with contextlib.closing(sqlite3.connect(path / "opencode.db")) as con, con:
+                if rows is None:
+                    con.execute("create table other (id)")
+                    continue
+                con.execute("create table session_v2 (id, directory, parent_id, time_created, time_updated)")
+                con.executemany(
+                    "insert into session_v2 values (?, '/p', null, ?2, ?2)",
+                    [(sid, int(at * 1000)) for sid, at in rows],
+                )
+        locator = zab.LOCATORS["opencode"]
+        self.assertEqual(locator["latest"]("/p", now - 50), "s-work")
+        self.assertFalse(locator["exists"]("nope"))
+
+        cfg = {"agents": {"opencode": {"command": ["opencode"], "resumeArgs": ["-s", "{id}"], "locator": "opencode"}}}
+        for sid, account in (("s-main", "default"), ("s-work", "work"), ("s-home", "home")):
+            state = {"agent": "opencode", "session_id": sid}
+            plan = ("opencode", ["opencode", "-s", sid], sid, {"AI_ACCOUNT_OPENCODE": account})
+            self.assertEqual(zab.plan_launch(cfg, state, zab.LOCATORS), plan)
+            self.assertEqual(zab.plan_recover(cfg, state, zab.LOCATORS, "/p", "t1"), plan)
 
     def test_watch_once_records_unclaimed_session(self):
         zab.write_state("other", "pi-agent", "taken")

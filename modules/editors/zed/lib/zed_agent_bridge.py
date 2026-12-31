@@ -370,32 +370,58 @@ def _opencode_db() -> Path:
     return base / "opencode/opencode.db"
 
 
-def _opencode_query(sql: str, params=()) -> list:
-    if not _opencode_db().exists():
-        return []
-    con = sqlite3.connect(f"file:{_opencode_db()}?mode=ro", uri=True, timeout=1)
+def _opencode_dbs() -> list[tuple[str, Path]]:
+    """The user's own database, then one per ai-accounts account: OpenCode keeps sessions in its account's."""
+    base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
+    accounts = Path(os.environ.get("AI_ACCOUNTS_STATE") or base / "icedos/ai-accounts") / "opencode"
+    dbs = [("default", _opencode_db()), *((db.parent.name, db) for db in sorted(accounts.glob("*/opencode.db")))]
+    return [(name, db) for name, db in dbs if db.exists()]
+
+
+def _opencode_query(db: Path, sql: str, params=()) -> list:
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1)
     try:
         return con.execute(sql, params).fetchall()
+    except sqlite3.Error as e:
+        # One locked or half-made account database must not hide the others.
+        log(f"opencode: {db}: {e!r}")
+        return []
     finally:
         con.close()
 
 
+def _opencode_account(sid: str) -> str | None:
+    for name, db in _opencode_dbs():
+        if _opencode_query(db, "select 1 from session_v2 where id=?", (sid,)):
+            return name
+    return None
+
+
 def opencode_exists(sid: str) -> bool:
-    return bool(_opencode_query("select 1 from session_v2 where id=?", (sid,)))
+    return _opencode_account(sid) is not None
+
+
+def opencode_env(sid: str) -> dict:
+    """The account to resume under; without it ai-account picks one that may not have the session."""
+    name = _opencode_account(sid)
+    return {"AI_ACCOUNT_OPENCODE": name} if name else {}
 
 
 def opencode_latest(cwd: str, since: float) -> str | None:
-    rows = _opencode_query(
-        "select id, directory, parent_id, time_created, time_updated from session_v2"
-        " where parent_id is null order by coalesce(time_updated, time_created) desc limit 50"
-    )
     target = cwd.rstrip("/") or "/"
     since_ms = since * 1000 if since < 1e11 else since
-    for sid, directory, _pid, t_created, t_updated in rows:
-        if ((directory or "").rstrip("/") or "/") == target:
-            if max(t_updated or 0, t_created or 0) >= since_ms:
-                return sid
-    return None
+    found = []
+    for _name, db in _opencode_dbs():
+        rows = _opencode_query(
+            db,
+            "select id, directory, time_created, time_updated from session_v2"
+            " where parent_id is null order by coalesce(time_updated, time_created) desc limit 50",
+        )
+        for sid, directory, t_created, t_updated in rows:
+            at = max(t_updated or 0, t_created or 0)
+            if ((directory or "").rstrip("/") or "/") == target and at >= since_ms:
+                found.append((at, sid))
+    return max(found)[1] if found else None
 
 
 LOCATORS = {
@@ -405,7 +431,7 @@ LOCATORS = {
     # pi's session_start extension reports its session: two pi threads in one cwd swap under a guess.
     "pi-agent": {"exists": pi_exists, "latest": pi_latest, "watch": False},
     "antigravity": {"exists": agy_exists, "latest": agy_latest},
-    "opencode": {"exists": opencode_exists, "latest": opencode_latest},
+    "opencode": {"exists": opencode_exists, "latest": opencode_latest, "env": opencode_env},
 }
 
 
@@ -442,6 +468,10 @@ def _resume_argv(agent: dict, sid: str) -> list[str]:
     return list(agent.get("command", [])) + [arg.replace("{id}", sid) for arg in agent.get("resumeArgs", [])]
 
 
+def _resume_env(locator: dict, sid: str) -> dict:
+    return locator["env"](sid) if "env" in locator else {}
+
+
 def plan_launch(cfg, state, locators, picker=agent_launch_choice):
     agents = cfg.get("agents", {})
     if state and state.get("agent") in agents:
@@ -449,7 +479,7 @@ def plan_launch(cfg, state, locators, picker=agent_launch_choice):
         locator = locators.get(agent.get("locator"))
         sid = state.get("session_id")
         if sid and locator and locator["exists"](sid):
-            return state["agent"], _resume_argv(agent, sid), sid, {}
+            return state["agent"], _resume_argv(agent, sid), sid, _resume_env(locator, sid)
     name, argv, env = picker()
     return name, argv, None, env
 
@@ -474,7 +504,7 @@ def plan_recover(cfg, state, locators, cwd: str, tid: str):
             return None
         write_state(tid, name, sid, launched_at=launched_at)
         log(f"recover tid={tid} agent={name} resume={sid} from locator")
-    return name, _resume_argv(agent, sid), sid, {}
+    return name, _resume_argv(agent, sid), sid, _resume_env(locator, sid)
 
 
 def _has_ancestor(pid: int, depth: int = 6) -> bool:
